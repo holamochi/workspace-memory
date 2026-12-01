@@ -12,6 +12,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "
 sys.path.insert(0, str(SCRIPTS))
 
 from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, write_json
+from workspace_inspect import survey
 
 INSTALLER = SCRIPTS / "install_workspace.py"
 CONTROL = SCRIPTS / "workspace_control.py"
@@ -352,6 +353,38 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError), self.store.lock():
             self.fail("Stale runtime entered a workspace after archive")
         self.assertFalse(self.store.agent.exists())
+
+    def test_history_scan_accepts_workspace_alias_and_preserves_turn_scope(self):
+        alias = self.root.parent / "project alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        nested = self.docs / "standalone"
+        nested.mkdir()
+        (nested / ".git").mkdir()
+        (self.docs / "linked").symlink_to(self.root.parent, target_is_directory=True)
+        codex = self.root.parent / "test-codex-home"
+        sessions = codex / "sessions/2026/12/01"
+        sessions.mkdir(parents=True)
+        records = [{"type": "session_meta", "payload": {"id": "example", "cwd": str(alias)}}]
+        for turn_id, cwd in (
+            ("project", alias / "docs"),
+            ("nested-repo", alias / "docs" / "standalone"),
+            ("outside-link", alias / "docs" / "linked"),
+        ):
+            records.extend((
+                {"type": "turn_context", "payload": {"turn_id": turn_id, "cwd": str(cwd),
+                                                     "runtime_workspace_roots": [str(alias)]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                      "content": [{"type": "input_text", "text": turn_id}]}},
+                {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": turn_id}},
+            ))
+        records.append({"type": "compacted", "payload": {"message": "unused summary"}})
+        (sessions / "rollout-example.jsonl").write_text(
+            "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8",
+        )
+        found = survey(self.root, codex_home=codex)
+        sources = [source for source in found["sources"] if source["kind"] == "codex"]
+        self.assertEqual(found["history"]["matched_sessions"], 1)
+        self.assertEqual([(s["completed_turns_sampled"], s["excerpt"]) for s in sources], [(1, "用户：project")])
 
     def test_historical_import_preserves_live_work_and_resolves_pending_items(self):
         live_id = self.create()

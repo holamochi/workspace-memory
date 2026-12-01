@@ -86,17 +86,24 @@ def _scoped_path(value, workspace: Path, *, directory: bool = True) -> bool:
     if not isinstance(value, str) or "\0" in value:
         return False
     path = Path(value)
-    if not path.is_absolute() or len(path.parts) > 64:
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) > 64:
         return False
     try:
         parts = path.relative_to(workspace).parts
     except ValueError:
-        return False
+        for ancestor in (path, *path.parents):
+            try:
+                same_workspace = ancestor.samefile(workspace)
+            except OSError:
+                continue
+            if same_workspace:
+                parts = path.relative_to(ancestor).parts
+                break
+        else:
+            return False
 
     current = workspace
     for index, part in enumerate(parts):
-        if part == "..":
-            return False
         current = current / part
         try:
             mode = current.lstat().st_mode
