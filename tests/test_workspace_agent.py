@@ -284,7 +284,11 @@ class WorkspaceTests(unittest.TestCase):
             self.finish("codex", session, {
                 **final, "new_task": {"title": f"第 {i} 批评测成果", "goal": "验收结果"},
             })
-        self.assertEqual(self.store.checkpoint(), 5)
+        self.submit("codex", "hook-smoke", "新建任务：Workspace Memory 自动钩子验收")
+        self.finish("codex", "hook-smoke", {
+            **final, "new_task": {"title": "Workspace Memory 自动钩子验收", "goal": "测试钩子"},
+        })
+        self.assertEqual(self.store.checkpoint(), 6)
         pending = "核对 OmniEdu-Pro 27B 三机七项评测验收"
         write_json(self.store.file("history-todo", "to-verify.json"), [{
             "key": "pro-sevenbench", "title": pending, "status": "to_verify",
@@ -296,11 +300,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertIsNone(result["task_id"])
                 self.assertEqual(result["task_resolution"], "to_verify")
                 self.assertEqual(result["task_candidates"][0]["title"], pending)
-        result = self.store.context("把评测任务标记完成")
-        self.assertIsNone(result["task_id"])
-        self.assertEqual(result["task_resolution"], "needs_choice")
-        self.assertEqual(len(result["task_candidates"]), 3)
-        self.assertLessEqual(len(result["context"].encode("utf-8")), MAX_CONTEXT_BYTES)
+        for query in (
+            "把评测任务标记完成",
+            "这是 Workspace Agent 自动注入的 smoke。把评测任务标记完成",
+            "这是 Workspace Agent 自动注入的 smoke\n把评测任务标记完成",
+        ):
+            with self.subTest(query=query):
+                result = self.store.context(query)
+                self.assertIsNone(result["task_id"])
+                self.assertEqual(result["task_resolution"], "needs_choice")
+                self.assertEqual(len(result["task_candidates"]), 3)
+                self.assertLessEqual(len(result["context"].encode("utf-8")), MAX_CONTEXT_BYTES)
 
     def test_duplicate_submit_replays_the_original_snapshot_without_rewinding_the_session(self):
         first = self.create()

@@ -344,7 +344,8 @@ class Workspace:
         if PAUSE_CONTINUATION.match(query) or CREATE_TASK.match(query):
             return TaskMatch()
         continuation = CONTINUE.match(query)
-        target = task_phrase(query[continuation.end():] if continuation else query)
+        requested_task = query[continuation.end():] if continuation else query
+        target = task_phrase(requested_task)
         index = read_json(self.file("task_abstract", "tasks.json"))
         query_terms = terms(query)
         explicit = [record for record in index if record["id"].casefold() in query_terms]
@@ -376,9 +377,10 @@ class Workspace:
                     return selected_task(exact[0])
                 return TaskMatch(reason="needs_choice", choices=tuple(exact[:MAX_TASK_CHOICES]))
 
-        status_change = STATUS_CHANGE.search(target)
+        status_change = STATUS_CHANGE.search(requested_task)
         if status_change:
-            query_terms = terms(target[:status_change.start()])
+            subject = re.split(r"[。！？!?\r\n]|\.\s+", requested_task[:status_change.start()])[-1]
+            query_terms = terms(subject)
         scores = []
         for row in index:
             title = " ".join([row["title"], *row.get("aliases", [])])
