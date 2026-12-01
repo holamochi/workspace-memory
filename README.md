@@ -81,6 +81,8 @@ python3 .workspace-agent/workspace_agent.py candidates "安装验收"
 
 可用 `prepare-selection` 指定候选 ID。需要按会话处理「继续」时，同时传入 `--client claude --session-id <会话ID>`，Codex 使用 `--client codex`。会话 ID 可在钩子诊断中找到。
 
+任务名称含糊时，`context` 和回合钩子最多给出 3 条候选摘要。用选中的任务 ID 开始下一回合即可更新它。匹配到 `to_verify` 时会提示先核对证据。要建立独立事项，可以明确说「新建任务」。
+
 设置 `WORKSPACE_AGENT_RERANKER` 可接入自定义筛选程序。该程序接收查询和最多八条候选摘要，返回最多两个候选 ID。筛选超时或输出无效时，钩子回到本地排序。
 
 </details>

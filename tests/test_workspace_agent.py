@@ -249,6 +249,59 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(current_task(self.submit("claude", "unbound", "继续")))
         self.assertEqual(self.store.checkpoint(), 2)
 
+    def test_unknown_or_multiple_task_ids_keep_writeback_unbound(self):
+        first = self.create()
+        second = self.create_second_task()
+        missing = "T-FFFFFFFFFFFF"
+        for index, (query, reason) in enumerate((
+            (f"修改 {missing} 的 Ridge inventory", "unknown_id"),
+            (f"Compare {first} and {missing}", "needs_choice"),
+            (f"Update {first} and {second}", "needs_choice"),
+        )):
+            with self.subTest(query=query):
+                match = self.store.context(query)
+                self.assertIsNone(match["task_id"])
+                self.assertEqual(match["task_resolution"], reason)
+                session = f"ambiguous-{index}"
+                self.submit("codex", session, query)
+                notice = self.finish("codex", session, {
+                    "new_task": {"title": "Accidental duplicate", "goal": "should be rejected"},
+                    "status": "todo", "summary": "attempted update from unclear selection",
+                })
+                self.assertIn("Resolve the task selection", notice["systemMessage"])
+        self.assertEqual(self.store.checkpoint(), 2)
+
+    def test_task_choices_include_pending_and_bound_generic_status_updates(self):
+        final = {
+            "new_task": {"title": "VeriGeo 4B 留出评测与结束标记诊断", "goal": "验收诊断"},
+            "status": "done", "summary": "完成重复生成与结束标记评测", "verification": "verified",
+        }
+        self.submit("codex", "create", "新建任务：VeriGeo 4B 评测")
+        self.finish("codex", "create", final)
+        for i in range(4):
+            session = f"sample-{i}"
+            self.submit("codex", session, f"新建任务：第 {i} 批评测")
+            self.finish("codex", session, {
+                **final, "new_task": {"title": f"第 {i} 批评测成果", "goal": "验收结果"},
+            })
+        self.assertEqual(self.store.checkpoint(), 5)
+        pending = "核对 OmniEdu-Pro 27B 三机七项评测验收"
+        write_json(self.store.file("history-todo", "to-verify.json"), [{
+            "key": "pro-sevenbench", "title": pending, "status": "to_verify",
+            "summary": "核对评测验收", "next": "寻找最后的验收回执", "sources": [],
+        }])
+        for query in (f"接手 {pending}", "接手 Pro 27B 三机七项验收"):
+            with self.subTest(query=query):
+                result = self.store.context(query)
+                self.assertIsNone(result["task_id"])
+                self.assertEqual(result["task_resolution"], "to_verify")
+                self.assertEqual(result["task_candidates"][0]["title"], pending)
+        result = self.store.context("把评测任务标记完成")
+        self.assertIsNone(result["task_id"])
+        self.assertEqual(result["task_resolution"], "needs_choice")
+        self.assertEqual(len(result["task_candidates"]), 3)
+        self.assertLessEqual(len(result["context"].encode("utf-8")), MAX_CONTEXT_BYTES)
+
     def test_duplicate_submit_replays_the_original_snapshot_without_rewinding_the_session(self):
         first = self.create()
         second = self.create_second_task()

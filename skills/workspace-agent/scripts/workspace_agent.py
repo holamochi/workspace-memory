@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from heapq import nlargest
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple, Optional
 import uuid
 
 if __name__ == "__main__":
@@ -23,6 +25,7 @@ from install_workspace import InstallError, has_registration, state_directory
 
 STATES = ("todo", "in_progress", "waiting", "blocked", "done")
 MAX_CONTEXT_BYTES = 3000
+MAX_TASK_CHOICES = 3
 MAX_CANDIDATES = 8
 MAX_MEMORIES = 2
 MAX_MEMORY_CONTENT_BYTES = 1000
@@ -30,6 +33,7 @@ MAX_MEMORY_PREVIEW_BYTES = 540
 PREFERRED_MEMORY_PREVIEW_BYTES = 320
 MAX_UPDATE_BYTES = 14000
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+TASK_REFERENCE = re.compile(r"t-[a-z0-9]{12}\Z")
 REPLY_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)", re.MULTILINE)
 UPDATE_FIELDS = {"task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory"}
 T3_SENDER = re.compile(r'\A\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]\r?\n\r?\n')
@@ -40,6 +44,15 @@ PAUSE_CONTINUATION = re.compile(
     re.I,
 )
 BARE_CONTINUATION = {"", "一下", "吧", "上次", "上次的任务", "the previous task", "this task"}
+CREATE_TASK = re.compile(
+    r"^(?:(?:请(?:帮我)?\s*|帮我\s*)?(?:新建|创建|新增)(?:\s*一(?:条|个))?\s*任务"
+    r"|(?:please\s+)?(?:create|add)\s+(?:a\s+)?(?:new\s+)?task\b)", re.I,
+)
+STATUS_CHANGE = re.compile(
+    r"(?:标记为?|标为|改成|改为|设为|更新为)\s*"
+    r"(?:done|todo|waiting|blocked|in_progress|已?完成|已?阻塞|待办|等待(?:中)?|进行中)"
+    r"(?:状态)?\s*[。.!！?？]*\s*$", re.I,
+)
 GUIDANCE = (
     "Workspace Agent: use the records below as project evidence. After meaningful work, "
     "end the final reply with one task update as a JSON object. You can use a `json` fence. "
@@ -240,6 +253,41 @@ def local_path(root, value):
     return relative.as_posix()
 
 
+class TaskMatch(NamedTuple):
+    task: Optional[dict] = None
+    reason: Optional[str] = None
+    choices: tuple[dict, ...] = ()
+
+
+def selected_task(row):
+    if row["status"] == "to_verify":
+        return TaskMatch(reason="to_verify", choices=(row,))
+    return TaskMatch(task=row)
+
+
+def task_choice_context(match):
+    instructions = {
+        "unknown_id": "Workspace Agent: no task matches that ID. Ask for the correct task ID.",
+        "needs_choice": "Workspace Agent: ask the user to choose a single task ID before writing an update.",
+        "to_verify": "Workspace Agent: this item is pending verification. Check its evidence before promoting it to a task.",
+    }
+    choices = []
+    for row in match.choices:
+        choice = {"title": json_excerpt(row["title"], 160), "status": row["status"]}
+        if "id" in row:
+            choice["id"] = row["id"]
+        if row.get("next"):
+            choice["next"] = json_excerpt(row["next"], 145)
+        choices.append(choice)
+    context = instructions[match.reason]
+    if choices:
+        context += "\nTask candidates " + json_text(choices)
+    return {
+        "task_id": None, "revision": None, "memory_ids": [], "path_ids": [],
+        "context": context, "task_resolution": match.reason, "task_candidates": choices,
+    }
+
+
 class Workspace:
     def __init__(self, root):
         self.root = root.resolve(strict=True)
@@ -289,33 +337,60 @@ class Workspace:
         return self.file("task", task_id, "state.json")
 
     def find_task(self, query, previous=None):
+        return self.match_task(query, previous).task
+
+    def match_task(self, query, previous=None):
         query = prompt_text(query)
-        if PAUSE_CONTINUATION.match(query):
-            return None
+        if PAUSE_CONTINUATION.match(query) or CREATE_TASK.match(query):
+            return TaskMatch()
         continuation = CONTINUE.match(query)
         target = task_phrase(query[continuation.end():] if continuation else query)
         index = read_json(self.file("task_abstract", "tasks.json"))
         query_terms = terms(query)
         explicit = [record for record in index if record["id"].casefold() in query_terms]
-        if explicit:
-            return explicit[0] if len(explicit) == 1 else None
+        mentioned_ids = {term for term in query_terms if TASK_REFERENCE.fullmatch(term)}
+        mentioned_ids.update(record["id"].casefold() for record in explicit)
+        if mentioned_ids:
+            if len(mentioned_ids) == 1 and len(explicit) == 1:
+                return TaskMatch(task=explicit[0])
+            return TaskMatch(reason="needs_choice" if len(mentioned_ids) > 1 else "unknown_id",
+                             choices=tuple(explicit[:MAX_TASK_CHOICES]))
         if continuation and target in BARE_CONTINUATION:
             prior = next((row for row in index if row["id"] == previous), None)
             if prior:
-                return prior
+                return TaskMatch(task=prior)
             active = [row for row in index if row["status"] in {"in_progress", "waiting", "blocked"}]
-            return active[0] if len(active) == 1 else None
+            if len(active) == 1:
+                return TaskMatch(task=active[0])
+            return TaskMatch(reason="needs_choice", choices=tuple(active[:MAX_TASK_CHOICES]))
+        pending = self.file("history-todo", "to-verify.json")
+        if pending.is_file():
+            index.extend(read_json(pending))
         if target:
             exact = [
                 row for row in index
                 if target in {task_phrase(value) for value in (row["title"], *row.get("aliases", []))}
             ]
             if exact:
-                return exact[0] if len(exact) == 1 else None
-        scored = sorted(((overlap(query_terms, row), row) for row in index), key=lambda pair: -pair[0])
-        if scored and scored[0][0] >= 6 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-            return scored[0][1]
-        return None
+                if len(exact) == 1:
+                    return selected_task(exact[0])
+                return TaskMatch(reason="needs_choice", choices=tuple(exact[:MAX_TASK_CHOICES]))
+
+        status_change = STATUS_CHANGE.search(target)
+        if status_change:
+            query_terms = terms(target[:status_change.start()])
+        scores = []
+        for row in index:
+            title = " ".join([row["title"], *row.get("aliases", [])])
+            hits = len(query_terms & terms(title))
+            if hits:
+                scores.append((hits, len(query_terms & terms(row.get("summary", ""))), row))
+        ranked = nlargest(MAX_TASK_CHOICES, scores, key=lambda match: match[:2])
+        if ranked and ranked[0][0] >= 2 and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
+            return selected_task(ranked[0][2])
+        if len(ranked) > 1 or status_change or continuation:
+            return TaskMatch(reason="needs_choice", choices=tuple(row for _, _, row in ranked))
+        return TaskMatch()
 
     def shortlist(self, query, task_id=None):
         query = prompt_text(query)
@@ -341,7 +416,10 @@ class Workspace:
 
     def context(self, query, previous=None, picks=None, guidance=False):
         query = prompt_text(query)
-        task = self.find_task(query, previous)
+        match = self.match_task(query, previous)
+        if match.reason:
+            return task_choice_context(match)
+        task = match.task
         candidates = self.shortlist(query, task["id"] if task else None)
         return self.render_context(task, candidates, picks, guidance)
 
@@ -355,7 +433,10 @@ class Workspace:
         return self.file("_runtime", "selections", f"{digest(*scope, query)}.json")
 
     def prompt_context(self, query, last_task, session_key):
-        task = self.find_task(query, last_task)
+        match = self.match_task(query, last_task)
+        if match.reason:
+            return {**task_choice_context(match), "selection": "local"}, []
+        task = match.task
         task_id = task["id"] if task else None
         candidates = self.shortlist(query, task_id)
         signature = selection_signature(task_id, candidates)
@@ -535,6 +616,8 @@ class Workspace:
         return self.prepare_delta(turn, delta) if delta is not None else None
 
     def prepare_delta(self, turn, delta):
+        if (turn.get("prompt_snapshot") or {}).get("task_resolution"):
+            raise ValueError("Resolve the task selection before writing an update")
         if ("task_id" in delta) == ("new_task" in delta):
             raise ValueError("Specify task_id or new_task")
         status = delta.get("status")
@@ -738,6 +821,8 @@ class Workspace:
                     detail.update(task_id=snapshot["task_id"], base_revision=snapshot["revision"],
                                   memory_ids=snapshot["memory_ids"], path_ids=snapshot["path_ids"],
                                   selection=snapshot["selection"])
+                    if snapshot.get("task_resolution"):
+                        detail["task_resolution"] = snapshot["task_resolution"]
             elif event in {"Stop", "StopFailure", "Interrupt"}:
                 active = read_json(reference) if reference.exists() else {}
                 if active:
@@ -845,11 +930,16 @@ def main():
                     path = workspace.file("_runtime", "sessions", f"{session_key}.json")
                     session = read_json(path) if path.is_file() else {}
                     last_task = session.get("last_task_id", session.get("task_id"))
-                task = workspace.find_task(query, last_task)
+                match = workspace.match_task(query, last_task)
+                task = match.task
                 task_id = task["id"] if task else None
-                candidates = workspace.shortlist(query, task_id)
+                candidates = workspace.shortlist(query, task_id) if not match.reason else []
                 if args.command == "candidates":
                     response = candidates
+                elif match.reason:
+                    if args.command == "prepare-selection":
+                        raise ValueError("Resolve the task selection before preparing memories")
+                    response = task_choice_context(match)
                 else:
                     if args.command == "prepare-selection":
                         path = workspace.selection_file(query, task_id, session_key)
