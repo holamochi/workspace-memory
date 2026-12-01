@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""Workspace-local task handoff, path index, and memory for Codex and Claude."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+STATES = ("todo", "in_progress", "waiting", "blocked", "done")
+MAX_CONTEXT_BYTES = 3000
+MAX_CANDIDATES = 8
+MAX_MEMORIES = 2
+MAX_MEMORY_CONTENT_BYTES = 1000
+MAX_MEMORY_PREVIEW_BYTES = 540
+PREFERRED_MEMORY_PREVIEW_BYTES = 320
+MAX_UPDATE_BYTES = 14000
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+REPLY_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)", re.MULTILINE)
+UPDATE_FIELDS = {"task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory"}
+T3_SENDER = re.compile(r'\A\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]\r?\n\r?\n')
+CONTINUE = re.compile(r"^(?:(?:请(?:帮我)?\s*)?(?:继续|接手|接着)|(?:please\s+)?(?:continue|resume|take over)\b)\s*[:：]?\s*", re.I)
+PAUSE_CONTINUATION = re.compile(
+    r"^(?:(?:请\s*)?(?:(?:先|暂时)\s*)?(?:别(?:再)?|不要(?:再)?|不用|不必|无需|不)\s*(?:继续|接手|接着)"
+    r"|(?:please\s+)?(?:do not|don['’]t|no need to)\s+(?:continue|resume|take over)\b)",
+    re.I,
+)
+BARE_CONTINUATION = {"", "一下", "吧", "上次", "上次的任务", "the previous task", "this task"}
+GUIDANCE = (
+    "Workspace Agent: use the records below as project evidence. After meaningful work, "
+    "end the final reply with one task update as a JSON object. You can use a `json` fence. "
+    '{"task_id":"T-…","status":"in_progress|waiting|blocked|done|todo",'
+    '"summary":"what changed","next":"next action","evidence":["relative/path"],'
+    '"verification":"actual check or source"}. '
+    'For new work with no matching task, replace task_id with '
+    '"new_task":{"title":"…","goal":"…","acceptance":"…","aliases":["…"]}. '
+    'Optionally add "paths":[{"path":"relative/path","purpose":"…"}] '
+    '(SSH uses "host":"alias" and an absolute path), and '
+    '"memory":[{"title":"…","content":"reusable project lesson","aliases":["…"],'
+    '"supersedes":"M-…"}] (supersedes only for a correction). '
+    "Include durable lessons when learned. Keep secrets and private data out. "
+    "The hook saves the update. Omit it when giving examples or answering without a durable change."
+)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def digest(*parts):
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def prompt_text(value):
+    return T3_SENDER.sub("", value, count=1).strip()
+
+
+def task_phrase(value):
+    return " ".join(value.strip(" \t\r\n。.!！?？").casefold().split())
+
+
+def session_state(turn, last_task):
+    task_id = turn["task_id"]
+    return {"id": turn["id"], "task_id": task_id, "last_task_id": task_id or last_task}
+
+
+def clip(value, budget):
+    return value.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+
+
+def excerpt(value, budget, head_percent=50):
+    encoded = value.encode("utf-8")
+    if len(encoded) <= budget:
+        return value
+    separator = " … "
+    available = budget - len(separator.encode("utf-8"))
+    if available < 2:
+        return clip(value, budget)
+    tail = max(1, available * (100 - head_percent) // 100)
+    return clip(value, available - tail) + separator + encoded[-tail:].decode("utf-8", errors="ignore")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def atomic_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def json_excerpt(value, budget):
+    if len(json_text(value).encode("utf-8")) - 2 <= budget:
+        return value
+    low, high = 0, min(len(value.encode("utf-8")), budget)
+    best = ""
+    while low <= high:
+        middle = (low + high) // 2
+        preview = excerpt(value, middle)
+        if len(json_text(preview).encode("utf-8")) - 2 <= budget:
+            best = preview
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def text_field(value, label, limit, required=False):
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text")
+    value = value.strip()
+    if (required and not value) or len(value.encode("utf-8")) > limit:
+        raise ValueError(f"{label} must fit in {limit} UTF-8 bytes")
+    if "\x00" in value:
+        raise ValueError(f"{label} contains a null byte")
+    return value
+
+
+def items(value, label, limit):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ValueError(f"{label} must be a list of up to {limit} items")
+    return value
+
+
+def fields(value, allowed, label):
+    if not isinstance(value, dict) or value.keys() - set(allowed):
+        raise ValueError(f"Invalid {label} fields")
+    return value
+
+
+def reply_fences(reply):
+    opening = None
+    for line in REPLY_FENCE.finditer(reply):
+        indent, marker, info = line.groups()
+        if opening is None:
+            if marker[0] != "`" or "`" not in info:
+                opening = line
+        elif marker[0] == opening[2][0] and len(marker) >= len(opening[2]) and not info.strip():
+            body = reply[opening.end():line.start()].strip()
+            yield opening[3].strip().casefold(), body, line.end(), indent == opening[1] == ""
+            opening = None
+
+
+def ordinary_update(body):
+    if not body.startswith("{") or len(body.encode("utf-8")) > MAX_UPDATE_BYTES:
+        return None
+    try:
+        delta = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if (delta.keys() <= UPDATE_FIELDS and {"status", "summary"} <= delta.keys()
+            and len(delta.keys() & {"task_id", "new_task"}) == 1):
+        return delta
+    return None
+
+
+def parse_reply_update(reply):
+    fences = list(reply_fences(reply))
+    explicit = [body for tag, body, _, _ in fences if tag == "agent-state"]
+    if explicit:
+        if len(explicit) != 1 or len(explicit[0].encode("utf-8")) > MAX_UPDATE_BYTES:
+            raise ValueError("Expected one bounded agent-state block")
+        return fields(json.loads(explicit[0]), UPDATE_FIELDS, "update")
+
+    generic = [(body, end) for tag, body, end, flush_left in fences if tag in {"json", ""} and flush_left]
+    if not generic or reply[generic[-1][1]:].strip():
+        return ordinary_update(reply.strip())
+    delta = ordinary_update(generic[-1][0])
+    if delta is not None and any(ordinary_update(body) is not None for body, _ in generic[:-1]):
+        raise ValueError("Expected one task update in the final reply")
+    return delta
+
+
+def recent_items(previous, current, limit):
+    new = dict.fromkeys(current)
+    return ([item for item in previous if item not in new] + list(new))[-limit:]
+
+
+def aliases(value):
+    return [text_field(entry, "alias", 80, True) for entry in items(value, "aliases", 8)]
+
+
+def terms(text):
+    lowered = text.casefold()
+    words = set(re.findall(r"[a-z0-9][a-z0-9_-]+", lowered))
+    for span in re.findall(r"[\u3400-\u9fff]+", lowered):
+        words.update(span[i:i + 2] for i in range(len(span) - 1))
+    return words
+
+
+def overlap(query_terms, row):
+    primary = " ".join([row["id"], row["title"], *row.get("aliases", [])])
+    return 3 * len(query_terms & terms(primary)) + len(query_terms & terms(row.get("summary", "")))
+
+
+class Workspace:
+    def __init__(self, root):
+        self.root = root.resolve(strict=True)
+        self.agent = self.root / "AGENT"
+        self.workspace_id = self._registration_id()
+
+    def _registration_id(self):
+        if self.agent.is_symlink():
+            raise ValueError("AGENT must be a directory in the workspace")
+        manifest = read_json(self.file("workspace.json"))
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or not manifest.get("workspace_id"):
+            raise ValueError("Unsupported workspace manifest")
+        return manifest["workspace_id"]
+
+    def file(self, *parts):
+        path = self.agent.joinpath(*parts)
+        if not path.resolve().is_relative_to(self.agent):
+            raise ValueError("AGENT path leaves the workspace")
+        return path
+
+    @contextmanager
+    def lock(self):
+        # Archive moves AGENT and its runtime lock, so take the project directory lock first.
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            if self._registration_id() != self.workspace_id:
+                raise ValueError("Workspace registration changed")
+            path = self.file("_runtime", "lock")
+            path.parent.mkdir(exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self.reconcile()
+                yield
+        finally:
+            os.close(fd)
+
+    def owns_cwd(self, cwd):
+        for directory in (cwd, *cwd.parents):
+            if directory == self.root:
+                return True
+            if (directory / "AGENT/workspace.json").is_file():
+                return False
+        return False
+
+    def task_file(self, task_id):
+        return self.file("task", task_id, "state.json")
+
+    def find_task(self, query, previous=None):
+        query = prompt_text(query)
+        if PAUSE_CONTINUATION.match(query):
+            return None
+        continuation = CONTINUE.match(query)
+        target = task_phrase(query[continuation.end():] if continuation else query)
+        index = read_json(self.file("task_abstract", "tasks.json"))
+        query_terms = terms(query)
+        explicit = [record for record in index if record["id"].casefold() in query_terms]
+        if explicit:
+            return explicit[0] if len(explicit) == 1 else None
+        if continuation and target in BARE_CONTINUATION:
+            prior = next((row for row in index if row["id"] == previous), None)
+            if prior:
+                return prior
+            active = [row for row in index if row["status"] in {"in_progress", "waiting", "blocked"}]
+            return active[0] if len(active) == 1 else None
+        if target:
+            exact = [
+                row for row in index
+                if target in {task_phrase(value) for value in (row["title"], *row.get("aliases", []))}
+            ]
+            if exact:
+                return exact[0] if len(exact) == 1 else None
+        scored = sorted(((overlap(query_terms, row), row) for row in index), key=lambda pair: -pair[0])
+        if scored and scored[0][0] >= 6 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+            return scored[0][1]
+        return None
+
+    def shortlist(self, query, task_id=None):
+        query = prompt_text(query)
+        if PAUSE_CONTINUATION.match(query):
+            return []
+        index = read_json(self.file("memory_index", "index.json"))
+        query_terms = terms(query)
+        scored = []
+        for row in index:
+            if row["state"] != "active":
+                continue
+            linked = task_id is not None and row["task_id"] == task_id
+            score = overlap(query_terms, row)
+            if linked or score >= 3:
+                scored.append((score + (4 if linked else 0), row))
+        return [
+            {
+                "id": row["id"], "title": clip(row["title"], 100),
+                "summary": clip(row["summary"], 180), "task_id": row["task_id"],
+            }
+            for _, row in sorted(scored, key=lambda pair: (-pair[0], pair[1]["id"]))[:MAX_CANDIDATES]
+        ]
+
+    def context(self, query, previous=None, picks=None, guidance=False):
+        query = prompt_text(query)
+        task = self.find_task(query, previous)
+        candidates = self.shortlist(query, task["id"] if task else None)
+        return self.render_context(task, candidates, picks, guidance)
+
+    def selection_file(self, query, task_id, session_key):
+        if session_key is not None:
+            scope = ("session", session_key)
+        elif task_id is not None:
+            scope = ("task", task_id)
+        else:
+            return None
+        return self.file("_runtime", "selections", f"{digest(*scope, query)}.json")
+
+    def prompt_context(self, query, last_task, session_key):
+        task = self.find_task(query, last_task)
+        task_id = task["id"] if task else None
+        candidates = self.shortlist(query, task_id)
+        signature = selection_signature(task_id, candidates)
+        considered = []
+        picks = None
+        source = "local"
+        for scope in (session_key, None):
+            path = self.selection_file(query, task_id, scope)
+            if path is None or not path.is_file():
+                continue
+            considered.append(path)
+            try:
+                prepared = read_json(path)
+                if not isinstance(prepared, dict) or prepared.get("signature") != signature:
+                    continue
+                validate_picks(prepared.get("picks"), [row["id"] for row in candidates])
+            except ValueError:
+                continue
+            picks = prepared["picks"]
+            source = "prepared"
+            break
+        if picks is None:
+            picks = rerank(query, candidates)
+            if picks is not None:
+                source = "ranker"
+            elif considered:
+                source = "reselected"
+        matched = self.render_context(task, candidates, picks, guidance=True)
+        return {**matched, "selection": source}, considered
+
+    def render_context(self, task, candidates, picks, guidance):
+        task_id = task["id"] if task else None
+        candidate_ids = [row["id"] for row in candidates]
+        if picks is None:
+            linked = [row["id"] for row in candidates if row["task_id"] == task_id and task_id]
+            picks = (linked or candidate_ids)[:MAX_MEMORIES]
+        validate_picks(picks, candidate_ids)
+
+        memories = []
+        for memory_id in picks:
+            record = read_json(self.file("memory_index", f"{memory_id}.json"))
+            source = ", ".join(clip(path, 60) for path in record["evidence"][:2])
+            label = f"Memory {memory_id} ({record['source_event']}, {source or 'see task log'}): "
+            with self.file("memory", f"{memory_id}.md").open("rb") as handle:
+                content = handle.read(MAX_MEMORY_CONTENT_BYTES).decode("utf-8", errors="ignore").strip()
+            capacity = min(len(content.encode("utf-8")), MAX_MEMORY_PREVIEW_BYTES)
+            memories.append((memory_id, label, content, capacity))
+
+        parts = [GUIDANCE] if guidance else []
+        # Count one newline per section and give back the last newline, which join omits.
+        remaining = MAX_CONTEXT_BYTES + 1 - sum(len(part.encode("utf-8")) + 1 for part in parts)
+        memory_labels = sum(len(label.encode("utf-8")) + 1 for _, label, _, _ in memories)
+        memory_reserve = sum(min(capacity, PREFERRED_MEMORY_PREVIEW_BYTES) for _, _, _, capacity in memories)
+        revision = None
+        if task_id:
+            detail = read_json(self.task_file(task_id))
+            revision = detail["revision"]
+            brief = {
+                "id": task_id, "title": clip(detail["title"], 125), "revision": revision,
+                "status": detail["status"], "goal": clip(detail["goal"], 170),
+                "acceptance": clip(detail["acceptance"], 165), "next": clip(detail["next"], 195),
+                "recent": [
+                    {"client": row["client"], "summary": excerpt(row["summary"], 400)}
+                    for row in detail["recent"]
+                ],
+                "verification": clip(detail["verification"], 150),
+                "evidence": [clip(value, 85) for value in detail["evidence"][-3:]],
+            }
+            task_segment = "Current task " + json_text(brief)
+            task_budget = remaining - memory_labels - memory_reserve - 1
+            for optional in ("goal", "acceptance", "verification", "evidence"):
+                if len(task_segment.encode("utf-8")) <= task_budget:
+                    break
+                del brief[optional]
+                task_segment = "Current task " + json_text(brief)
+            if len(task_segment.encode("utf-8")) > task_budget:
+                brief["title"] = json_excerpt(brief["title"], 100)
+                brief["next"] = json_excerpt(detail["next"], 150)
+                for entry in brief["recent"]:
+                    entry["summary"] = ""
+                text_budget = task_budget - len(("Current task " + json_text(brief)).encode("utf-8"))
+                for count, (entry, source) in enumerate(zip(brief["recent"], detail["recent"])):
+                    share = text_budget // (len(brief["recent"]) - count)
+                    entry["summary"] = json_excerpt(source["summary"], share)
+                    text_budget -= len(json_text(entry["summary"]).encode("utf-8")) - 2
+                task_segment = "Current task " + json_text(brief)
+            parts.append(task_segment)
+            remaining -= len(task_segment.encode("utf-8")) + 1
+
+        path_ids = []
+        path_segments = []
+        remaining -= memory_labels
+        if task_id:
+            for path_id in detail["path_ids"][-2:]:
+                record = read_json(self.file("path_index", f"{path_id}.json"))
+                address = f"{record['host']}:{record['path']}" if record.get("host") else record["path"]
+                segment = f"Path {path_id}: {clip(address, 150)} ({clip(record['purpose'], 90)})"
+                size = len(segment.encode("utf-8")) + 1
+                if size <= remaining - memory_reserve:
+                    path_segments.append(segment)
+                    path_ids.append(path_id)
+                    remaining -= size
+
+        memory_ids = []
+        for index, (memory_id, label, content, capacity) in enumerate(memories):
+            later_capacity = sum(size for _, _, _, size in memories[index + 1:])
+            share = max(remaining // (len(memories) - index), remaining - later_capacity)
+            preview = excerpt(content, min(capacity, share), head_percent=75)
+            parts.append(label + preview)
+            memory_ids.append(memory_id)
+            remaining -= len(preview.encode("utf-8"))
+
+        return {
+            "task_id": task_id, "revision": revision, "memory_ids": memory_ids, "path_ids": path_ids,
+            "context": "\n".join([*parts, *path_segments]),
+        }
+
+    def local_path(self, value):
+        value = text_field(value, "workspace path", 450, True)
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("Workspace paths must be relative")
+        resolved = (self.root / path).resolve()
+        if not resolved.is_relative_to(self.root) or not resolved.exists():
+            raise ValueError("Workspace path must exist inside this workspace")
+        relative = resolved.relative_to(self.root)
+        for part in relative.parts:
+            name = part.casefold()
+            if name in {".ssh", ".git", ".gnupg", ".aws", "auth.json", "credentials.json"} or (
+                name == ".env" or name.startswith(".env.")
+            ):
+                raise ValueError("Sensitive paths cannot be registered")
+        return relative.as_posix()
+
+    def normalize_paths(self, raw, evidence):
+        paths = {}
+        for value in evidence:
+            key = ("local", "", value)
+            paths[key] = {"kind": "local", "path": value, "purpose": ""}
+        for row in items(raw, "paths", 6):
+            fields(row, ("path", "purpose", "host"), "path")
+            purpose = text_field(row.get("purpose", ""), "purpose", 250, True)
+            host = text_field(row.get("host", ""), "SSH host", 100)
+            if host:
+                path = text_field(row.get("path"), "remote path", 450, True)
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+                    raise ValueError("SSH host must be a host alias")
+                if not path.startswith("/") or ".." in PurePosixPath(path).parts:
+                    raise ValueError("SSH paths must be absolute")
+                path = PurePosixPath(path).as_posix()
+                key = ("ssh", host, path)
+                paths[key] = {"kind": "ssh", "path": path, "host": host, "purpose": purpose}
+            else:
+                path = self.local_path(row.get("path"))
+                key = ("local", "", path)
+                paths[key] = {"kind": "local", "path": path, "purpose": purpose}
+        return [{"id": "P-" + digest(*key)[:12].upper(), **row} for key, row in paths.items()]
+
+    def normalize_memory(self, raw, turn, task_id, evidence):
+        records = []
+        replaced = set()
+        index = read_json(self.file("memory_index", "index.json"))
+        active = {row["id"]: row for row in index if row["state"] == "active"}
+        for n, row in enumerate(items(raw, "memory", 3)):
+            fields(row, ("title", "content", "aliases", "supersedes", "evidence"), "memory")
+            title = text_field(row.get("title"), "memory title", 180, True)
+            content = text_field(row.get("content"), "memory content", MAX_MEMORY_CONTENT_BYTES, True)
+            source_paths = list(dict.fromkeys(
+                self.local_path(path) for path in items(row.get("evidence", evidence), "memory evidence", 5)
+            ))
+            supersedes = row.get("supersedes")
+            if supersedes is not None:
+                if not isinstance(supersedes, str) or supersedes not in active or supersedes in replaced:
+                    raise ValueError("supersedes must identify one active memory")
+                replaced.add(supersedes)
+            else:
+                duplicate = any(
+                    row["title"] == title and row["content_hash"] == digest(content)
+                    for row in active.values()
+                )
+                if duplicate or any(row["title"] == title and row["content"] == content for row in records):
+                    continue
+            records.append({
+                "id": "M-" + digest(turn["id"], str(n))[:12].upper(), "title": title, "content": content,
+                "summary": clip(content, 200), "content_hash": digest(content),
+                "aliases": aliases(row.get("aliases", [])), "supersedes": supersedes,
+                "source_event": turn["id"], "task_id": task_id, "evidence": source_paths,
+                "state": "active",
+            })
+        return records
+
+    def prepare_update(self, turn, reply):
+        delta = parse_reply_update(reply)
+        if delta is None:
+            return None
+        if ("task_id" in delta) == ("new_task" in delta):
+            raise ValueError("Specify task_id or new_task")
+        status = delta.get("status")
+        if status not in STATES:
+            raise ValueError("Unknown task status")
+        summary = text_field(delta.get("summary"), "summary", 850, True)
+        next_step = text_field(delta.get("next", ""), "next", 550)
+        verification = text_field(delta.get("verification", ""), "verification", 450)
+        evidence = list(dict.fromkeys(
+            self.local_path(path) for path in items(delta.get("evidence", []), "evidence", 5)
+        ))
+        if status == "done" and not (evidence or verification):
+            raise ValueError("A completed task needs evidence or a verification result")
+
+        if "new_task" in delta:
+            if turn["task_id"]:
+                raise ValueError("This turn is bound to an existing task")
+            new = fields(delta["new_task"], ("title", "goal", "acceptance", "aliases"), "new_task")
+            task_id = "T-" + digest(turn["id"])[:12].upper()
+            state = {
+                "id": task_id, "title": text_field(new.get("title"), "title", 160, True),
+                "goal": text_field(new.get("goal"), "goal", 480, True),
+                "acceptance": text_field(new.get("acceptance", ""), "acceptance", 420),
+                "aliases": aliases(new.get("aliases", [])), "revision": 0,
+                "recent": [], "evidence": [], "path_ids": [],
+            }
+        else:
+            task_id = delta["task_id"]
+            if not isinstance(task_id, str) or not NAME.fullmatch(task_id) or task_id != turn["task_id"]:
+                raise ValueError("Update must target the task selected for the current turn")
+            state = read_json(self.task_file(task_id))
+            if state["revision"] != turn["base_revision"]:
+                return "conflict"
+
+        paths = self.normalize_paths(delta.get("paths", []), evidence)
+        memory = self.normalize_memory(delta.get("memory", []), turn, task_id, evidence)
+        revision = state["revision"] + 1
+        state.update(
+            status=status, next=next_step, revision=revision, verification=verification,
+            updated_at=now(),
+            recent=[*state["recent"][-1:], {"client": turn["client"], "summary": summary}],
+            evidence=recent_items(state["evidence"], evidence, 8),
+            path_ids=recent_items(state["path_ids"], (entry["id"] for entry in paths), 12),
+        )
+        return {
+            **{key: turn[key] for key in ("id", "client", "session_id", "session_key")},
+            "at": now(), "task_id": task_id, "revision": revision, "summary": summary,
+            "evidence": evidence, "verification": verification,
+            "paths": paths, "memory": memory, "state": state,
+        }
+
+    def project_views(self):
+        tasks, sessions = [], {}
+        status = {value: [] for value in STATES}
+        for path in sorted(self.file("task").glob("*/state.json")):
+            state = read_json(self.file(*path.relative_to(self.agent).parts))
+            brief = {key: state[key] for key in ("id", "title", "status", "aliases", "next", "revision")}
+            brief.update(summary=state["recent"][-1]["summary"], path=path.relative_to(self.root).as_posix())
+            tasks.append(brief)
+            status[state["status"]].append({key: brief[key] for key in ("id", "title", "next", "revision")})
+            for file in sorted(path.parent.glob("sessions/*/*.json")):
+                record = read_json(self.file(*file.relative_to(self.agent).parts))
+                session = sessions.setdefault(record["session_key"], {
+                    "client": record["client"], "session_id": record["session_id"], "entries": [],
+                })
+                session["entries"].append({
+                    "task_id": state["id"], "summary": record["summary"], "revision": record["revision"],
+                    "path": file.relative_to(self.root).as_posix(),
+                })
+        memory = [
+            read_json(self.file("memory_index", path.name))
+            for path in sorted(self.file("memory_index").glob("M-*.json"))
+        ]
+        write_json(self.file("task_abstract", "tasks.json"), tasks)
+        write_json(self.file("task_abstract", "sessions.json"), sessions)
+        write_json(self.file("history-todo", "status.json"), status)
+        write_json(self.file("memory_index", "index.json"), memory)
+
+    def materialize(self, record):
+        task_id = record["task_id"]
+        for path in record["paths"]:
+            target = self.file("path_index", f"{path['id']}.json")
+            previous = read_json(target) if target.exists() else {}
+            entry = {**previous, **path}
+            entry.update(
+                purpose=path["purpose"] or previous.get("purpose", "Task evidence"),
+                seen_at=record["at"], source_event=record["id"],
+                state="declared" if path["kind"] == "ssh" else "observed",
+                task_ids=list(dict.fromkeys([*previous.get("task_ids", []), task_id]))[-20:],
+            )
+            write_json(target, entry)
+        for memory in record["memory"]:
+            metadata = {key: value for key, value in memory.items() if key != "content"}
+            metadata["created_at"] = record["at"]
+            if memory["supersedes"]:
+                target = self.file("memory_index", f"{memory['supersedes']}.json")
+                old = read_json(target)
+                old.update(state="superseded", replaced_by=memory["id"])
+                write_json(target, old)
+            atomic_text(self.file("memory", f"{memory['id']}.md"), memory["content"] + "\n")
+            write_json(self.file("memory_index", f"{memory['id']}.json"), metadata)
+        session_record = {key: value for key, value in record.items() if key != "state"}
+        write_json(
+            self.file("task", task_id, "sessions", record["session_key"], f"{record['revision']:08d}.json"),
+            session_record,
+        )
+        write_json(self.task_file(task_id), record["state"])
+
+    def checkpoint(self):
+        path = self.file("_runtime", "checkpoint.json")
+        return read_json(path)["sequence"] if path.exists() else 0
+
+    def reconcile(self):
+        last = self.checkpoint()
+        for file in sorted(self.file("_journal").glob("*.json")):
+            sequence = int(file.name.split("-", 1)[0])
+            if sequence <= last:
+                continue
+            if sequence != last + 1:
+                raise ValueError("Workspace journal sequence gap")
+            record = read_json(self.file("_journal", file.name))
+            self.materialize(record)
+            self.project_views()
+            write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
+            last = sequence
+
+    def save_update(self, turn, reply):
+        journal = self.file("_journal")
+        previous = next(journal.glob(f"*-{turn['id']}.json"), None)
+        if previous is not None:
+            return "replayed", read_json(self.file("_journal", previous.name))["task_id"]
+        record = self.prepare_update(turn, reply)
+        if record is None or record == "conflict":
+            return (record or "no_change"), turn["task_id"]
+        sequence = self.checkpoint() + 1
+        write_json(self.file("_journal", f"{sequence:016d}-{turn['id']}.json"), record)
+        self.materialize(record)
+        self.project_views()
+        write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
+        return "applied", record["task_id"]
+
+    def hook(self, client, payload):
+        cwd = Path(payload["cwd"]).resolve()
+        if not self.owns_cwd(cwd):
+            return {}
+        event, session_id = payload["hook_event_name"], payload["session_id"]
+        session_key = digest(client, session_id)
+        session_path = self.file("_runtime", "sessions", f"{session_key}.json")
+        native_turn = payload.get("turn_id")
+        reference = (
+            self.file("_runtime", "turn_refs", f"{digest(session_key, native_turn)}.json")
+            if native_turn else session_path
+        )
+        context, detail = "", {}
+        with self.lock():
+            previous = read_json(session_path) if session_path.exists() else {}
+            last_task = previous.get("last_task_id", previous.get("task_id"))
+            turn = {}
+            if event == "SessionStart":
+                context = "Workspace Agent loads the relevant project records when you submit a request."
+                if self.file("OVERVIEW.md").is_file():
+                    context += " The sourced project overview is available at AGENT/OVERVIEW.md."
+            elif event == "UserPromptSubmit":
+                raw_query = payload.get("prompt") or ""
+                prompt_id = payload.get("message_id")
+                turn_id = (
+                    digest(session_key, native_turn or "", prompt_id or digest(raw_query))
+                    if native_turn or prompt_id else uuid.uuid4().hex
+                )
+                turn_path = self.file("_runtime", "turns", f"{turn_id}.json")
+                considered = []
+                if turn_path.exists():
+                    turn = read_json(turn_path)
+                    snapshot = turn.get("prompt_snapshot")
+                    detail["duplicate"] = True
+                    # Only repair publication if the saved predecessor is still current.
+                    publish = (snapshot is not None and turn["stage"] == "submitted"
+                               and previous.get("id") == turn["previous_turn_id"])
+                else:
+                    snapshot, considered = self.prompt_context(prompt_text(raw_query), last_task, session_key)
+                    turn = {
+                        "id": turn_id, "client": client, "session_key": session_key, "session_id": session_id,
+                        "task_id": snapshot["task_id"], "base_revision": snapshot["revision"],
+                        "stage": "submitted", "at": now(), "previous_turn_id": previous.get("id"),
+                        "prompt_snapshot": snapshot,
+                    }
+                    write_json(turn_path, turn)
+                    publish = True
+                if publish:
+                    active = session_state(turn, last_task)
+                    if native_turn:
+                        write_json(reference, active)
+                    write_json(session_path, active)
+                for path in considered:
+                    path.unlink(missing_ok=True)
+                if snapshot is not None:
+                    context = snapshot["context"]
+                    detail.update(task_id=snapshot["task_id"], base_revision=snapshot["revision"],
+                                  memory_ids=snapshot["memory_ids"], path_ids=snapshot["path_ids"],
+                                  selection=snapshot["selection"])
+            elif event in {"Stop", "StopFailure", "Interrupt"}:
+                active = read_json(reference) if reference.exists() else {}
+                if active:
+                    turn_path = self.file("_runtime", "turns", f"{active['id']}.json")
+                    turn = read_json(turn_path)
+                    if turn["stage"] == "submitted":
+                        outcome, task_id = "interrupted", turn["task_id"]
+                        if event == "Stop":
+                            try:
+                                outcome, task_id = self.save_update(turn, payload.get("last_assistant_message") or "")
+                            except ValueError as exc:
+                                outcome = "rejected"
+                                detail["error"] = str(exc)
+                        turn.update(stage=outcome, task_id=task_id)
+                        write_json(turn_path, turn)
+                        if previous.get("id") == turn["id"]:
+                            write_json(session_path, session_state(turn, last_task))
+                    else:
+                        detail["duplicate"] = True
+                    detail["outcome"] = turn["stage"]
+                else:
+                    detail["outcome"] = "missing_submit"
+            else:
+                return {}
+
+            record = {
+                "at": now(), "client": client, "event": event, "session_id": session_id,
+                "native_turn": native_turn, "event_id": turn.get("id"), "task_id": turn.get("task_id"),
+                "context_bytes": len(context.encode("utf-8")), **detail,
+            }
+            with self.file("_runtime", "hooks.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json_text(record) + "\n")
+        if context:
+            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        if detail.get("outcome") in {"rejected", "conflict"}:
+            reason = detail.get("error") or "Task changed in another session"
+            return {"systemMessage": f"Workspace Agent: {reason}. Progress was not applied."}
+        return {}
+
+
+def selection_signature(task_id, candidates):
+    return digest(task_id or "", json_text(candidates))
+
+
+def validate_picks(picks, candidate_ids):
+    if not isinstance(picks, list) or len(picks) > MAX_MEMORIES or any(
+        not isinstance(value, str) or value not in candidate_ids for value in picks
+    ) or len(set(picks)) != len(picks):
+        raise ValueError("Selection must contain up to two distinct candidate IDs")
+
+
+def rerank(query, candidates):
+    executable = os.environ.get("WORKSPACE_AGENT_RERANKER")
+    if not executable or len(candidates) < 3:
+        return None
+    request = {"query": clip(query, 1200), "candidates": candidates, "limit": MAX_MEMORIES}
+    try:
+        result = subprocess.run(
+            [executable], input=json_text(request), text=True, capture_output=True,
+            timeout=3, check=True,
+        )
+        picks = json.loads(result.stdout)
+        validate_picks(picks, [row["id"] for row in candidates])
+        return picks
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def locate_workspace(cwd):
+    for directory in (cwd, *cwd.parents):
+        if (directory / "AGENT/workspace.json").is_file():
+            return directory
+    installed = Path(__file__).resolve().parent
+    if installed.name == ".workspace-agent":
+        return installed.parent
+    raise ValueError("Pass --workspace or run inside an initialized workspace")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    event = commands.add_parser("hook")
+    event.add_argument("client", choices=("codex", "claude"))
+    for name in ("candidates", "context", "prepare-selection"):
+        query = commands.add_parser(name)
+        query.add_argument("query")
+        query.add_argument("--client", choices=("codex", "claude"))
+        query.add_argument("--session-id")
+        if name != "candidates":
+            query.add_argument("--picks", nargs="*", required=name == "prepare-selection")
+    args = parser.parse_args()
+    try:
+        workspace = Workspace(args.workspace or locate_workspace(Path.cwd()))
+        if args.command == "hook":
+            response = workspace.hook(args.client, json.load(sys.stdin))
+        else:
+            if bool(args.client) != bool(args.session_id):
+                parser.error("--client and --session-id must be provided together")
+            query = prompt_text(args.query)
+            session_key = digest(args.client, args.session_id) if args.client else None
+            with workspace.lock():
+                last_task = None
+                if session_key is not None:
+                    path = workspace.file("_runtime", "sessions", f"{session_key}.json")
+                    session = read_json(path) if path.is_file() else {}
+                    last_task = session.get("last_task_id", session.get("task_id"))
+                task = workspace.find_task(query, last_task)
+                task_id = task["id"] if task else None
+                candidates = workspace.shortlist(query, task_id)
+                if args.command == "candidates":
+                    response = candidates
+                else:
+                    if args.command == "prepare-selection":
+                        path = workspace.selection_file(query, task_id, session_key)
+                        if path is None:
+                            raise ValueError("Select a specific task or provide --client and --session-id")
+                    response = workspace.render_context(task, candidates, args.picks, guidance=False)
+                    if args.command == "prepare-selection":
+                        write_json(path, {"signature": selection_signature(task_id, candidates), "picks": args.picks})
+        print(json.dumps(response, ensure_ascii=False))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if args.command != "hook":
+            parser.exit(1, f"Workspace Agent: {exc}\n")
+        print(json.dumps({"systemMessage": f"Workspace Agent could not process the hook: {type(exc).__name__}"}))
+
+
+if __name__ == "__main__":
+    main()

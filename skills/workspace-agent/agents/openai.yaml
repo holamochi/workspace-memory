@@ -1,0 +1,4 @@
+interface:
+  display_name: "Workspace Agent"
+  short_description: "Initialize and manage shared workspace memory"
+  default_prompt: "Use $workspace-agent to initialize this workspace."

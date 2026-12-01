@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+/AGENT/
+/.workspace-agent/
+/.workspace-agent-archives/
+/.codex/hooks.json
+/.claude/settings.json
