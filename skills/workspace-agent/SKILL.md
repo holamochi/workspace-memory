@@ -9,6 +9,16 @@ description: 初始化、迁移、诊断、停用或恢复项目的 Workspace Ag
 
 用 `python3 "<本技能路径>/scripts/workspace_control.py" <参数> --workspace "<项目根目录>"`。目标使用用户指定的项目根目录；多根项目先用会话和工作区信息定位目标。脚本依赖 macOS 或 Linux 的 Python 3.9+。
 
+## 会话启动
+
+首次读取项目历史时优先复用当前请求的 Workspace Agent 注入上下文。缺少注入时运行 `python3 -B "<本技能路径>/scripts/workspace_start.py" --workspace "<实际工作目录>" --query "<任务 ID、标题或少量关键词>"`。省略 `--query` 时只探测。该入口支持 macOS、Linux 和 Windows 的 Python 3.9+，只读项目记录。它识别最近的项目边界，返回 `available`、`missing`、`disabled`、`damaged` 或 `excluded`。
+
+`available` 时用返回的 `context` 回答。匹配到任务时，`source` 是本轮已读取、可直接引用的任务状态文件，路径相对于 `workspace`。入口或钩子的上下文足以回答时，立即结束历史检索。只有用户的问题确需缺失字段时，才定点读取同一任务的来源文件。不要为了核验引用或补充背景枚举工作区、其他任务或相邻工作区。
+
+`missing` 时继续原任务，并在本次回复中主动询问一次是否初始化。用户已明确同意或明确要求创建时，使用返回的项目根目录初始化。用户拒绝后，本会话对该项目无需重复询问。`disabled` 或 `excluded` 时继续原任务。`damaged` 时可用 `doctor` 核查。
+
+## 管理命令
+
 | 意图 | 参数 |
 | --- | --- |
 | 只盘点项目和可见历史 | `inspect`，可加 `--history-limit 0` 只盘点文件 |

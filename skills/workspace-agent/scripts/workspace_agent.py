@@ -4,7 +4,6 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 from heapq import nlargest
 import json
@@ -310,6 +309,8 @@ class Workspace:
 
     @contextmanager
     def lock(self):
+        import fcntl
+
         # Lifecycle commands can move the data directory and its runtime lock.
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -339,6 +340,12 @@ class Workspace:
     def find_task(self, query, previous=None):
         return self.match_task(query, previous).task
 
+    def read_context_json(self, path, expected):
+        value = read_json(path)
+        if not isinstance(value, expected):
+            raise ValueError(f"Expected a JSON {expected.__name__} in {path}")
+        return value
+
     def match_task(self, query, previous=None):
         query = prompt_text(query)
         if PAUSE_CONTINUATION.match(query) or CREATE_TASK.match(query):
@@ -346,7 +353,7 @@ class Workspace:
         continuation = CONTINUE.match(query)
         requested_task = query[continuation.end():] if continuation else query
         target = task_phrase(requested_task)
-        index = read_json(self.file("task_abstract", "tasks.json"))
+        index = self.read_context_json(self.file("task_abstract", "tasks.json"), list)
         query_terms = terms(query)
         explicit = [record for record in index if record["id"].casefold() in query_terms]
         mentioned_ids = {term for term in query_terms if TASK_REFERENCE.fullmatch(term)}
@@ -366,7 +373,7 @@ class Workspace:
             return TaskMatch(reason="needs_choice", choices=tuple(active[:MAX_TASK_CHOICES]))
         pending = self.file("history-todo", "to-verify.json")
         if pending.is_file():
-            index.extend(read_json(pending))
+            index.extend(self.read_context_json(pending, list))
         if target:
             exact = [
                 row for row in index
@@ -398,7 +405,7 @@ class Workspace:
         query = prompt_text(query)
         if PAUSE_CONTINUATION.match(query):
             return []
-        index = read_json(self.file("memory_index", "index.json"))
+        index = self.read_context_json(self.file("memory_index", "index.json"), list)
         query_terms = terms(query)
         scored = []
         for row in index:
@@ -469,6 +476,10 @@ class Workspace:
         matched = self.render_context(task, candidates, picks, guidance=True)
         return {**matched, "selection": source}, considered
 
+    def read_memory_preview(self, path):
+        with path.open("rb") as handle:
+            return handle.read(MAX_MEMORY_CONTENT_BYTES)
+
     def render_context(self, task, candidates, picks, guidance):
         task_id = task["id"] if task else None
         candidate_ids = [row["id"] for row in candidates]
@@ -479,11 +490,10 @@ class Workspace:
 
         memories = []
         for memory_id in picks:
-            record = read_json(self.file("memory_index", f"{memory_id}.json"))
+            record = self.read_context_json(self.file("memory_index", f"{memory_id}.json"), dict)
             source = ", ".join(clip(path, 60) for path in record["evidence"][:2])
             label = f"Memory {memory_id} ({record['source_event']}, {source or 'see task log'}): "
-            with self.file("memory", f"{memory_id}.md").open("rb") as handle:
-                content = handle.read(MAX_MEMORY_CONTENT_BYTES).decode("utf-8", errors="ignore").strip()
+            content = self.read_memory_preview(self.file("memory", f"{memory_id}.md")).decode("utf-8", errors="ignore").strip()
             capacity = min(len(content.encode("utf-8")), MAX_MEMORY_PREVIEW_BYTES)
             memories.append((memory_id, label, content, capacity))
 
@@ -494,7 +504,7 @@ class Workspace:
         memory_reserve = sum(min(capacity, PREFERRED_MEMORY_PREVIEW_BYTES) for _, _, _, capacity in memories)
         revision = None
         if task_id:
-            detail = read_json(self.task_file(task_id))
+            detail = self.read_context_json(self.task_file(task_id), dict)
             revision = detail["revision"]
             brief = {
                 "id": task_id, "title": clip(detail["title"], 125), "revision": revision,
@@ -533,7 +543,7 @@ class Workspace:
         remaining -= memory_labels
         if task_id:
             for path_id in detail["path_ids"][-2:]:
-                record = read_json(self.file("path_index", f"{path_id}.json"))
+                record = self.read_context_json(self.file("path_index", f"{path_id}.json"), dict)
                 address = f"{record['host']}:{record['path']}" if record.get("host") else record["path"]
                 segment = f"Path {path_id}: {clip(address, 150)} ({clip(record['purpose'], 90)})"
                 size = len(segment.encode("utf-8")) + 1

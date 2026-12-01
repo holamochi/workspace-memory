@@ -13,9 +13,11 @@ sys.path.insert(0, str(SCRIPTS))
 
 from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, write_json
 from workspace_inspect import survey
+from workspace_start import StartupContext, probe
 
 INSTALLER = SCRIPTS / "install_workspace.py"
 CONTROL = SCRIPTS / "workspace_control.py"
+START = SCRIPTS / "workspace_start.py"
 
 
 def installed(root):
@@ -416,6 +418,93 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError), self.store.lock():
             self.fail("Stale runtime entered a workspace after archive")
         self.assertFalse(self.store.agent.exists())
+
+    def test_startup_probe_finds_parent_but_stops_at_nested_worktree(self):
+        nested = self.docs / "standalone"
+        checkout = nested / "src"
+        checkout.mkdir(parents=True)
+        (nested / ".git").write_text("gitdir: worktrees/standalone\n")
+        plain = self.root.parent / "empty directory"
+        plain.mkdir()
+        self.assertEqual(probe(self.docs, None)["workspace"], str(self.root.resolve()))
+        for directory, expected_root in ((checkout, nested), (plain, plain)):
+            before = sorted(directory.iterdir())
+            self.assertEqual(probe(directory, "some task"), {
+                "workspace": str(expected_root.resolve()), "status": "missing",
+            })
+            self.assertEqual(sorted(directory.iterdir()), before)
+        self.assertEqual(probe(Path.home(), None)["status"], "excluded")
+
+    def test_startup_reads_one_task_without_lock_or_personal_history(self):
+        self.assertFalse(self.store.file("_runtime").exists())
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import runpy, sys; sys.modules['fcntl'] = None; sys.path.insert(0, sys.argv[1]); "
+             "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+             str(SCRIPTS), str(START), "--workspace", str(self.docs), "--query", "inventory"],
+            capture_output=True, text=True, check=True,
+        )
+        empty = json.loads(result.stdout)
+        self.assertEqual(empty["context"], "")
+        self.assertNotIn("source", empty)
+        self.assertFalse(self.store.file("_runtime").exists())
+        task_id = self.create()
+        self.create_second_task()
+        before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with patch.object(StartupContext, "lock", side_effect=AssertionError("Startup took a runtime lock")):
+            result = probe(self.docs, task_id)
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["task_id"], task_id)
+        self.assertEqual(result["source"], f".workspace-memory/task/{task_id}/state.json")
+        self.assertIn("RIDGE-FIRST", result["context"])
+        self.assertIn("Check the inactive entries", result["context"])
+        self.assertNotIn("SECOND-RECALL-MARKER", result["context"])
+        self.assertLessEqual(len(result["context"].encode("utf-8")), MAX_CONTEXT_BYTES)
+        self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_startup_distinguishes_legacy_detached_archive_and_damage(self):
+        self.control("migrate", "--rollback")
+        self.store = Workspace(self.root)
+        task_id = self.create()
+        result = probe(self.docs, task_id)
+        self.assertEqual((result["status"], result["data_directory"]), ("available", "AGENT"))
+        self.assertEqual(result["source"], f"AGENT/task/{task_id}/state.json")
+        self.control("uninstall")
+        result = probe(self.docs, "inventory")
+        self.assertEqual((result["status"], result["reason"]), ("disabled", "detached"))
+        self.assertNotIn("context", result)
+        self.control("uninstall", "--archive-data")
+        result = probe(self.docs, "inventory")
+        self.assertEqual((result["status"], result["reason"]), ("disabled", "archived"))
+        marker = next((self.root / ".workspace-agent-archives").iterdir()) / ".workspace-agent/install.json"
+        marker.write_text("{}\n")
+        result = probe(self.docs, None)
+        self.assertEqual(result["status"], "damaged")
+        self.assertIn("metadata", result["detail"])
+
+    def test_startup_searches_large_index_and_rejects_linked_records(self):
+        task_id = self.create()
+        tasks = self.store.file("task_abstract", "tasks.json")
+        found = json.loads(tasks.read_bytes())[0]
+        unrelated = [
+            {"id": f"T-{index:012X}", "title": f"Fixture task {index}", "aliases": [],
+             "status": "done", "summary": "This entry records an unrelated measurement. " * 8,
+             "path": f".workspace-memory/task/T-{index:012X}/state.json"}
+            for index in range(5000)
+        ]
+        write_json(tasks, [*unrelated, found])
+        self.assertGreater(tasks.stat().st_size, 1024 * 1024)
+        for query in (task_id, found["title"]):
+            result = probe(self.root, query)
+            self.assertEqual((result["status"], result["task_id"]), ("available", task_id))
+            self.assertIn("RIDGE-FIRST", result["context"])
+
+        index = self.store.file("memory_index", "index.json")
+        index.unlink()
+        index.symlink_to(self.docs / "proof.txt")
+        result = probe(self.root, None)
+        self.assertEqual(result["status"], "damaged")
+        self.assertIn("regular file", result["detail"])
 
     def test_history_scan_accepts_workspace_alias_and_preserves_turn_scope(self):
         alias = self.root.parent / "project alias"

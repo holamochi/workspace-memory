@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -473,6 +472,8 @@ def manage(project: Path, action: str, requested_clients: list[str]) -> None:
 
 
 def main() -> int:
+    import fcntl
+
     parser = argparse.ArgumentParser(description="Manage project-local Workspace Agent integration")
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("init", "doctor", "uninstall"):

@@ -56,6 +56,23 @@ python3 "$control" doctor --workspace "$project_root"
 
 只接入 Codex 时传入 `--clients codex`。Claude Code 和使用 Claude 钩子的 T3 DeepSeek 对应 `--clients claude`。 [技能操作说明](skills/workspace-agent/SKILL.md)
 
+### 从全局指令接入
+
+把下方规则加入 Codex 的用户级 `AGENTS.md` 和 Claude Code 的用户级 `CLAUDE.md`。命令假定技能安装在 `$HOME/.codex/skills/workspace-agent`，安装在其他位置时使用实际路径。启动入口仅用 Python 3.9+ 的标准库，可在 macOS、Linux 和 Windows 读取记录。在 Windows 上可用 `python -B` 运行。项目初始化和钩子仍需要 macOS 或 Linux。
+
+<!-- workspace-agent-global:start -->
+```markdown
+## Workspace Memory
+
+- 每个新会话首次处理能确定本地项目目录的请求时，先使用当前请求的 Workspace Agent 注入上下文。已有相关注入时直接复用，跳过探测和重复读取。纯聊天或没有可确认项目目录时跳过。
+- 缺少注入时，用这个入口首次读取项目历史。运行 `python3 -B "$HOME/.codex/skills/workspace-agent/scripts/workspace_start.py" --workspace "<当前项目的实际工作目录>" --query "<当前任务 ID、标题或少量无敏感信息的关键词>"`。无具体任务时省略 `--query`。工具缺失时继续原任务。
+- `available` 时用返回的 `context` 回答。`source` 是本轮已读取、可直接引用的任务状态文件，路径相对于 `workspace`。无论用入口还是钩子注入，信息足以回答时立即结束历史检索。只有用户的问题确需缺失字段时，才定点读取同一任务的来源文件。不要为了核验引用或补充背景枚举工作区、其他任务或相邻工作区。
+- `missing` 时继续原任务，并在本次回复中主动询问一次是否初始化。用户明确同意或已经明确要求创建时，按 `workspace-agent` 技能在返回的项目根目录初始化。用户拒绝后，本会话对同一项目不再询问。`disabled` 或 `excluded` 时继续原任务。`damaged` 时说明发现的问题，需进一步排查时使用 `doctor`。
+```
+<!-- workspace-agent-global:end -->
+
+探测沿工作目录向上查找最近的已接入项目或 Git 仓库边界，支持 `.workspace-memory/` 和已登记的 `AGENT/`。在全新的非 Git 项目里，请传入项目根目录。停用后保留的记录和归档都返回 `disabled`。用户主目录与文件系统根目录返回 `excluded`。带 `--query` 时先检索项目任务和记忆摘要索引，再读取匹配的条目。匹配到任务时，`source` 指向本次实际读取的 `task/<任务 ID>/state.json`。返回的上下文与钩子共用 3,000 UTF-8 字节上限。探测和读取都无需创建运行锁、执行项目脚本或扫描个人会话。`doctor` 可进一步检查配置、记录完整性和钩子事件。
+
 ## 数据与隐私
 
 每个工作区有自己的 `.workspace-memory/` 数据。日常记录保存在项目目录，钩子注入的上下文会随请求交给所选模型客户端。默认在本机筛选，每轮最多注入一个匹配任务和两条记忆，总上限为 3,000 UTF-8 字节。
