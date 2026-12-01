@@ -6,6 +6,7 @@ import json
 import re
 
 import install_workspace as installer
+import workspace_history as history
 import workspace_overview as overview
 
 
@@ -27,9 +28,9 @@ def archives(root):
         if not ARCHIVE_NAME.fullmatch(item.name) or item.is_symlink() or not item.is_dir():
             continue
         plan = installer.Plan(item)
-        registration = item / "AGENT/workspace.json"
         directory = item / ".workspace-agent"
         try:
+            registration = installer.state_directory(item) / "workspace.json"
             before, manifest = installer.load_manifest(plan, directory / "install.json", registration)
             if before is None or manifest["clients"]:
                 raise installer.InstallError("Expected a detached workspace with an archive manifest")
@@ -42,8 +43,8 @@ def archives(root):
     return result
 
 
-def hook_sample(root, clients):
-    path = root / "AGENT/_runtime/hooks.jsonl"
+def hook_sample(root, agent, clients):
+    path = agent / "_runtime/hooks.jsonl"
     if not installer.Plan(root).check_dir(path.parent):
         return {client: {"state": "not_observed"} for client in clients}, 0
     if path.is_symlink():
@@ -84,10 +85,10 @@ def hook_sample(root, clients):
     return result, malformed
 
 
-def journal(root):
-    folder = root / "AGENT/_journal"
+def journal(root, agent):
+    folder = agent / "_journal"
     entries = sorted(folder.glob("*.json")) if installer.Plan(root).check_dir(folder) else []
-    marker = read(root, "AGENT/_runtime/checkpoint.json", dict)
+    marker = read(root, agent / "_runtime/checkpoint.json", dict)
     sequence = marker.get("sequence") if marker is not None else 0
     if type(sequence) is not int or sequence < 0:
         raise installer.InstallError("Invalid journal checkpoint sequence")
@@ -116,8 +117,9 @@ def diagnose(root):
             if entry["state"] == "incomplete":
                 issues.append({"area": "archive", "detail": f"{entry['name']}: {entry['detail']}"})
         plan = installer.Plan(root)
+        agent = installer.state_directory(root)
         marker, manifest = installer.load_manifest(
-            plan, root / ".workspace-agent/install.json", root / "AGENT/workspace.json"
+            plan, root / ".workspace-agent/install.json", agent / "workspace.json"
         )
         if marker is None:
             if issues:
@@ -129,6 +131,7 @@ def diagnose(root):
                 checks["parent_workspace"] = str(parent)
             return result
         result["workspace_id"] = manifest["workspace_id"]
+        checks["data_directory"] = agent.name
         clients = list(manifest["clients"])
         result["status"] = "installed" if clients else "detached"
         if issues:
@@ -153,15 +156,19 @@ def diagnose(root):
         return "verified"
 
     def verify_overview():
-        target = root / "AGENT" / overview.OVERVIEW
+        target = agent / overview.OVERVIEW
         if plan.read(target) is None:
             return "missing"
         return "generated" if overview.owned(target, manifest["workspace_id"]) else "edited_or_unowned"
 
     checks["files"] = record("registration", verify_install)
     checks["overview"] = record("overview", verify_overview)
-    checks["ledger"] = record("journal", lambda: journal(root))
-    hook_rows = record("hooks", lambda: hook_sample(root, clients))
+    checks["ledger"] = record("journal", lambda: journal(root, agent))
+    pending = agent / history.PENDING
+    checks["history_to_verify"] = record(
+        "history", lambda: len(history.pending_items(pending)) if plan.check_dir(pending.parent) else 0,
+    )
+    hook_rows = record("hooks", lambda: hook_sample(root, agent, clients))
     if hook_rows is not None:
         checks["runtime"], checks["malformed_recent_audit_rows"] = hook_rows
         checks["runtime_scope"] = "recent persisted events; live trust and future sessions require an actual hook run"

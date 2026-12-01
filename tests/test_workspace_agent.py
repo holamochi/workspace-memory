@@ -14,6 +14,7 @@ sys.path.insert(0, str(SCRIPTS))
 from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, write_json
 
 INSTALLER = SCRIPTS / "install_workspace.py"
+CONTROL = SCRIPTS / "workspace_control.py"
 
 
 def installed(root):
@@ -54,6 +55,13 @@ class WorkspaceTests(unittest.TestCase):
 
     def finish(self, client, session, delta, turn=None):
         return self.hook(client, "Stop", session, turn, last_assistant_message=block(delta))
+
+    def control(self, *args, check=True):
+        return subprocess.run(
+            [sys.executable, str(CONTROL), *args, "--workspace", str(self.root)],
+            text=True, capture_output=True, check=check,
+            env={**os.environ, "CODEX_HOME": str(self.root.parent / "empty-codex-home")},
+        )
 
     def create(self):
         self.submit("codex", "first", "Begin the ridge inventory", "start")
@@ -338,12 +346,158 @@ class WorkspaceTests(unittest.TestCase):
             with self.store.lock(), self.assertRaises(BlockingIOError):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            (self.root / "AGENT").rename(self.root / "archived-agent")
+            self.store.agent.rename(self.root / "archived-agent")
         finally:
             os.close(fd)
         with self.assertRaises(FileNotFoundError), self.store.lock():
             self.fail("Stale runtime entered a workspace after archive")
-        self.assertFalse((self.root / "AGENT").exists())
+        self.assertFalse(self.store.agent.exists())
+
+    def test_historical_import_preserves_live_work_and_resolves_pending_items(self):
+        live_id = self.create()
+        live_before = self.store.task_file(live_id).read_bytes()
+        source = {
+            "id": "T3-01", "workspace": str(self.root.resolve()), "label": "Recorded work",
+            "locator": "[Recorded work](t3-thread://v2/environment/one)",
+        }
+        confirmed = {
+            "key": "bay-inventory", "title": "Bay inventory", "status": "done",
+            "summary": "Final measurements published.", "verification": "Compared the published rows.",
+            "sources": ["T3-01"], "evidence": ["docs/proof.txt"],
+        }
+        pending = {
+            "key": "harbor-calibration", "title": "Harbor calibration", "status": "to_verify",
+            "summary": "Find the completed calibration record.", "sources": ["T3-01"],
+        }
+        overlap = {**confirmed, "key": "ridge-inventory", "title": "RIDGELINE!"}
+        report = self.root.parent / "report.json"
+        write_json(report, {"workspace": source["workspace"], "t3_sources": [source],
+                            "tasks": [confirmed, pending, overlap]})
+        self.control("init", "--report", str(report))
+        overview = self.store.file("OVERVIEW.md").read_bytes()
+        status_file = self.store.file("history-todo", "status.json")
+        pending_file = self.store.file("history-todo", "to-verify.json")
+        statuses = json.loads(status_file.read_text())
+        history_id = statuses["done"][0]["id"]
+        self.assertEqual(statuses["waiting"][0]["id"], live_id)
+        self.assertEqual(self.store.task_file(live_id).read_bytes(), live_before)
+        log = next(self.store.file("task", history_id, "sessions").glob("*/*.json"))
+        self.assertEqual(json.loads(log.read_text())["sources"][0]["locator"], source["locator"])
+        self.assertEqual(json.loads(pending_file.read_text())[0]["key"], pending["key"])
+        self.assertIsNone(self.store.find_task(pending["title"]))
+        self.assertEqual(self.store.checkpoint(), 2)
+
+        handoff = self.submit("claude", "live-follow-up", history_id)
+        self.assertEqual(current_task(handoff)["status"], "done")
+        self.finish("claude", "live-follow-up", {
+            "task_id": history_id, "status": "waiting", "summary": "A follow-up was requested.", "next": "Review it",
+        })
+        updated = self.store.task_file(history_id).read_bytes()
+        self.control("init", "--report", str(report))
+        self.assertEqual(self.store.checkpoint(), 3)
+        self.assertEqual(self.store.task_file(history_id).read_bytes(), updated)
+        self.assertEqual(self.store.file("OVERVIEW.md").read_bytes(), overview)
+
+        resolved = {**pending, "status": "done", "verification": "Located the signed calibration sheet."}
+        write_json(report, {"workspace": source["workspace"], "t3_sources": [source], "tasks": [resolved]})
+        self.control("init", "--report", str(report))
+        self.assertEqual(json.loads(pending_file.read_text()), [])
+        self.assertEqual(self.store.checkpoint(), 4)
+        self.assertEqual(json.loads(status_file.read_text())["done"][0]["title"], pending["title"])
+
+    def test_invalid_evidence_does_not_partially_import_a_report(self):
+        source = {
+            "id": "T3-01", "workspace": str(self.root.resolve()), "label": "History",
+            "locator": "[History](t3-thread://v2/environment/example)",
+        }
+        valid = {
+            "key": "candidate", "title": "Candidate", "status": "done",
+            "summary": "Verified result.", "verification": "Compared charts.", "sources": ["T3-01"],
+        }
+        report = self.root.parent / "report.json"
+        for invalid in (
+            {**valid, "sources": ["T3-99"]},
+            {**valid, "evidence": ["../outside"]},
+            {**valid, "verification": ""},
+        ):
+            with self.subTest(invalid=invalid):
+                write_json(report, {"workspace": source["workspace"], "t3_sources": [source], "tasks": [
+                    valid, {**invalid, "key": "invalid", "title": "Another candidate"},
+                ]})
+                result = self.control("init", "--report", str(report), check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.store.checkpoint(), 0)
+                self.assertFalse(self.store.file("OVERVIEW.md").exists())
+
+    def test_migration_rebases_indexes_and_rollback_keeps_intervening_updates(self):
+        self.assertEqual(self.store.agent.name, ".workspace-memory")
+        self.control("migrate", "--rollback")
+        self.store = Workspace(self.root)
+        self.assertEqual(self.store.agent.name, "AGENT")
+        task_id = self.create()
+        self.submit("claude", "across-layout", task_id)
+        instructions = self.root / "AGENTS.md"
+        instructions.write_bytes(b"Project custom text.\n" + instructions.read_bytes())
+        hook_config = (self.root / ".codex/hooks.json").read_bytes()
+        original = self.store.task_file(task_id).read_bytes()
+        original_instructions = instructions.read_bytes()
+        journal = next(self.store.file("_journal").glob("*.json")).read_bytes()
+        workspace_id = self.store.workspace_id
+
+        preview = json.loads(self.control("migrate", "--dry-run").stdout)
+        self.assertEqual(preview["state"], "preview")
+        self.assertEqual(instructions.read_bytes(), original_instructions)
+        self.assertTrue(self.store.agent.is_dir())
+        self.assertFalse((self.root / ".workspace-memory").exists())
+        (self.root / ".workspace-memory").symlink_to(self.docs)
+        self.assertNotEqual(self.control("migrate", check=False).returncode, 0)
+        (self.root / ".workspace-memory").unlink()
+
+        self.control("migrate")
+        self.store = Workspace(self.root)
+        self.assertEqual(self.store.workspace_id, workspace_id)
+        self.assertEqual((self.root / ".codex/hooks.json").read_bytes(), hook_config)
+        self.assertIn(b"Project custom text.\n", instructions.read_bytes())
+        self.assertIn(b".workspace-memory/README.md", instructions.read_bytes())
+        self.assertEqual(self.store.task_file(task_id).read_bytes(), original)
+        self.assertEqual(next(self.store.file("_journal").glob("*.json")).read_bytes(), journal)
+        path = json.loads(self.store.file("task_abstract", "tasks.json").read_text())[0]["path"]
+        self.assertEqual(Path(path).parts[0], ".workspace-memory")
+        self.assertTrue((self.root / path).samefile(self.store.task_file(task_id)))
+        self.finish("claude", "across-layout", {
+            "task_id": task_id, "status": "done", "summary": "Verified across the migration.",
+            "evidence": ["docs/proof.txt"],
+        })
+        self.control("migrate", "--rollback")
+        self.store = Workspace(self.root)
+        self.assertEqual(self.store.agent.name, "AGENT")
+        self.assertEqual(instructions.read_bytes(), original_instructions)
+        self.assertEqual(self.store.checkpoint(), 2)
+        self.assertEqual(json.loads(self.store.task_file(task_id).read_text())["status"], "done")
+
+    def test_hook_subprocess_and_archive_round_trip_in_both_layouts(self):
+        for layout in (".workspace-memory", "AGENT"):
+            with self.subTest(layout=layout):
+                if layout == "AGENT":
+                    self.control("migrate", "--rollback")
+                state = self.root / layout
+                result = subprocess.run(
+                    [sys.executable, str(self.root / ".workspace-agent/workspace_agent.py"),
+                     "--workspace", str(self.root), "hook", "codex"],
+                    input=json.dumps({"cwd": str(self.root), "session_id": "test-cli", "hook_event_name": "SessionStart"}),
+                    text=True, capture_output=True, check=True,
+                    env={key: value for key, value in os.environ.items() if key != "PYTHONDONTWRITEBYTECODE"},
+                )
+                self.assertIn("hookSpecificOutput", json.loads(result.stdout))
+                self.assertTrue((state / "_runtime/hooks.jsonl").is_file())
+                self.assertFalse((self.root / ".workspace-agent/__pycache__").exists())
+                self.control("uninstall", "--archive-data")
+                archive = next((self.root / ".workspace-agent-archives").iterdir())
+                self.assertTrue((archive / layout / "workspace.json").is_file())
+                self.assertFalse(state.exists())
+                self.control("restore", archive.name)
+                self.assertEqual(Workspace(self.root).agent.name, layout)
+                self.control("init", "--history-limit", "0")
 
     def test_optional_reranker_only_expands_selected_memory(self):
         self.submit("codex", "rank", "Create lookup procedure", "first")

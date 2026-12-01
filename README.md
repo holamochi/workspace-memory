@@ -4,13 +4,13 @@
 
 [快速开始](#快速开始) · [数据与隐私](#数据与隐私) · [测试](#测试)
 
-Workspace Memory 提供 `workspace-agent` 技能。Codex 和使用 Claude Code 钩子协议的客户端可以共用项目根目录里的 `AGENT/`，按任务读写同一份记录。
+Workspace Memory 提供 `workspace-agent` 技能。Codex 和使用 Claude Code 钩子协议的客户端可以共用项目根目录里的 `.workspace-memory/`，按任务读写同一份记录。
 
 ## 为什么做 Workspace Memory
 
 隔几天回到一个项目，最花时间的往往是翻聊天记录，确认上次做到了哪一步，哪些结论已经核对过。Workspace Memory 把这些信息按任务留在项目里。需要接手时，客户端只取当前任务和少量相关记忆。
 
-- **初始化项目**时，技能根据现有文档和能核对归属的近期会话整理概览。概览标出已确认的事实、历史线索和待核实项。
+- **初始化项目**时，技能根据现有文档和能核对归属的近期会话整理概览。状态已确认的历史任务带着来源进入任务列表，待核实的事项单独显示。
 - **继续任务**时，钩子按请求加载相关内容。同一会话可直接说「继续」，也可以用任务 ID、完整标题或唯一别名切换任务。
 - **记录进展**时，模型可以在回复末尾用普通 `json` 代码块写回状态、验证证据、下一步和可复用经验。写回会核对当前任务版本，避免过期的会话更新覆盖新进展。
 
@@ -58,15 +58,16 @@ python3 "$control" doctor --workspace "$project_root"
 
 ## 数据与隐私
 
-每个工作区有自己的 `AGENT/` 数据。日常记录保存在项目目录，钩子注入的上下文会随请求交给所选模型客户端。默认在本机筛选，每轮最多注入一个匹配任务和两条记忆，总上限为 3,000 UTF-8 字节。
+每个工作区有自己的 `.workspace-memory/` 数据。日常记录保存在项目目录，钩子注入的上下文会随请求交给所选模型客户端。默认在本机筛选，每轮最多注入一个匹配任务和两条记忆，总上限为 3,000 UTF-8 字节。
 
 | 路径 | 内容 |
 | --- | --- |
-| `AGENT/OVERVIEW.md` | 初始化时的项目概览和来源索引 |
-| `AGENT/task/` 和 `AGENT/task_abstract/` | 任务状态、证据、下一步和会话索引 |
-| `AGENT/memory/`、`AGENT/memory_index/` 和 `AGENT/path_index/` | 可复用经验、记忆索引和相关路径 |
-| `AGENT/history-todo/` | 按状态查看任务 |
-| `AGENT/_journal/` 和 `AGENT/_runtime/` | 更新记录、回合和钩子诊断 |
+| `OVERVIEW.md` | 初始化时的项目概览和来源索引 |
+| `task/` 和 `task_abstract/` | 任务状态、证据、下一步和会话索引 |
+| `memory/`、`memory_index/` 和 `path_index/` | 可复用经验、记忆索引和相关路径 |
+| `history-todo/status.json` | 按状态查看当前任务 |
+| `history-todo/to-verify.json` | 状态待核实的历史事项及其来源 |
+| `_journal/` 和 `_runtime/` | 更新记录、回合和钩子诊断 |
 
 <details>
 <summary>手动查看上下文与筛选候选记忆</summary>
@@ -86,10 +87,11 @@ python3 .workspace-agent/workspace_agent.py candidates "安装验收"
 
 ## 升级与停用
 
-升级后对原项目重新运行 `init`，即可更新项目内的运行脚本并保留原有任务、记忆和概览。
+升级后运行 `init` 可更新运行脚本并保留数据目录。已有 `AGENT/` 的项目可先运行 `migrate --dry-run` 检查范围，再执行 `migrate` 切换到 `.workspace-memory/`。在嵌套工作区中，也要升级上一级工作区的运行脚本，让它识别子项目的新布局。
 
 | 操作 | 命令 |
 | --- | --- |
+| 恢复旧目录布局并保留新进展 | `migrate --rollback` |
 | 预演停用 | `uninstall --dry-run` |
 | 停用钩子并保留项目记录 | `uninstall` |
 | 停用并把记录移入项目内的归档 | `uninstall --archive-data` |
@@ -103,4 +105,4 @@ python3 .workspace-agent/workspace_agent.py candidates "安装验收"
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖跨会话续接、JSON 写回、重复回合、预选隔离、上下文上限和归档锁。macOS 上已用 T3 DeepSeek V4.1 Flash 验证过实际续接和写回。
+测试覆盖历史任务去重、跨布局续接、迁移回滚、JSON 写回、上下文上限和归档。macOS 上已用 T3 DeepSeek V4.1 Flash 验证过实际续接和写回。

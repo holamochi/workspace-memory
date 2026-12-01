@@ -11,17 +11,17 @@ import tempfile
 
 import install_workspace as installer
 import workspace_diagnostics as diagnostics
+import workspace_history as history
 import workspace_overview as overview
 
 
-ROOTS = ("AGENT", ".workspace-agent")
 ARCHIVE_ROOT = ".workspace-agent-archives"
 TASK = r"T-[0-9A-F]{12}"
 EVENT = r"(?:[0-9a-f]{24}|[0-9a-f]{32})"
 SESSION = r"[0-9a-f]{24}"
 AGENT_FILES = re.compile(
     r"(?:workspace\.json|README\.md|OVERVIEW\.md|task_abstract/(?:tasks|sessions)\.json"
-    r"|history-todo/status\.json|memory_index/index\.json"
+    r"|history-todo/(?:status|to-verify)\.json|memory_index/index\.json"
     r"|path_index/P-[0-9A-F]{12}\.json|memory_index/M-[0-9A-F]{12}\.json|memory/M-[0-9A-F]{12}\.md"
     rf"|task/{TASK}/(?:state\.json|sessions/{SESSION}/\d{{8}}\.json)"
     rf"|_journal/\d{{16}}-{EVENT}\.json"
@@ -34,23 +34,22 @@ AGENT_DIRECTORIES = re.compile(
 )
 
 
-def validate_owned_state(root):
+def validate_owned_state(root, agent, *, archiving=True):
     directory = root / ".workspace-agent"
     installer.directory_exists(directory)
-    installer.directory_exists(root / "AGENT")
+    installer.directory_exists(agent)
     plan = installer.Plan(root)
     manifest_path = directory / "install.json"
-    registration = root / "AGENT/workspace.json"
+    registration = agent / "workspace.json"
     before, manifest = installer.load_manifest(plan, manifest_path, registration)
     if before is None:
-        raise installer.InstallError(f"No managed workspace to archive in {root}")
+        raise installer.InstallError(f"No managed workspace records in {root}")
     installer.check_workspace(plan, registration, manifest, fresh=False, doctor=True)
     installer.check_bundle(plan, directory, manifest["bundle"], fresh=False, doctor=True)
     known = {"install.json", *installer.BUNDLE}
     for path in directory.iterdir():
         if path.name not in known or not stat.S_ISREG(path.lstat().st_mode):
-            raise installer.InstallError(f"Archive would include an unmanaged entry: {path.relative_to(root)}")
-    agent = root / "AGENT"
+            raise installer.InstallError(f"Unmanaged entry in workspace runtime: {path.relative_to(root)}")
     for path in agent.rglob("*"):
         relative = path.relative_to(agent).as_posix()
         mode = path.lstat().st_mode
@@ -58,28 +57,28 @@ def validate_owned_state(root):
             owned = AGENT_DIRECTORIES.fullmatch(relative)
         elif stat.S_ISREG(mode):
             owned = AGENT_FILES.fullmatch(relative)
-            if relative == "README.md":
+            if archiving and relative == "README.md":
                 owned = path.read_bytes() == installer.README.encode("utf-8")
-            if relative == overview.OVERVIEW:
+            if archiving and relative == overview.OVERVIEW:
                 owned = overview.owned(path, manifest["workspace_id"])
         else:
             owned = False
         if not owned:
-            raise installer.InstallError(f"Archive would include an unmanaged entry: AGENT/{relative}")
+            raise installer.InstallError(f"Unmanaged entry in workspace records: {path.relative_to(root)}")
     return manifest
 
 
-def check_restore_targets(target):
-    for name in ROOTS:
+def check_restore_targets(target, roots):
+    for name in roots:
         if (target / name).exists() or (target / name).is_symlink():
             raise installer.InstallError(f"Restore target already exists: {target / name}")
 
 
-def move_roots(source, target):
-    check_restore_targets(target)
+def move_roots(source, target, roots):
+    check_restore_targets(target, roots)
     moved = []
     try:
-        for name in ROOTS:
+        for name in roots:
             os.replace(source / name, target / name)
             moved.append(name)
     except BaseException:
@@ -89,8 +88,8 @@ def move_roots(source, target):
 
 
 @contextmanager
-def idle_runtime(root):
-    current_lock = root / "AGENT/_runtime/lock"
+def idle_runtime(agent):
+    current_lock = agent / "_runtime/lock"
     with (current_lock.open("rb") if current_lock.is_file() else nullcontext()) as lock:
         if lock is not None:
             try:
@@ -101,16 +100,18 @@ def idle_runtime(root):
 
 
 def archive(root):
-    validate_owned_state(root)
-    with idle_runtime(root):
-        validate_owned_state(root)
+    agent = installer.state_directory(root)
+    roots = (agent.name, ".workspace-agent")
+    validate_owned_state(root, agent)
+    with idle_runtime(agent):
+        validate_owned_state(root, agent)
         parent = root / ARCHIVE_ROOT
         if not installer.directory_exists(parent):
             parent.mkdir(mode=0o700)
         target = Path(tempfile.mkdtemp(prefix=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-"), dir=parent))
         try:
             installer.manage(root, "uninstall", [])
-            move_roots(root, target)
+            move_roots(root, target, roots)
         except BaseException:
             if not any(target.iterdir()):
                 target.rmdir()
@@ -128,23 +129,79 @@ def restore(root, name, dry_run=False):
     source = parent / name
     if not installer.directory_exists(source):
         raise installer.InstallError(f"Archive not found: {name}")
-    if not all((source / directory).is_dir() for directory in ROOTS):
-        raise installer.InstallError(f"Archive is incomplete: inspect its AGENT and .workspace-agent directories at {source}")
-    manifest = validate_owned_state(source)
+    agent = installer.state_directory(source)
+    roots = (agent.name, ".workspace-agent")
+    if not all(installer.directory_exists(source / directory) for directory in roots):
+        raise installer.InstallError(f"Archive is incomplete: inspect its data and runtime directories at {source}")
+    manifest = validate_owned_state(source, agent)
     if manifest["clients"]:
         raise installer.InstallError("Archive must contain a detached workspace")
+    check_restore_targets(root, tuple(dict.fromkeys((*roots, installer.state_directory(root).name))))
     if dry_run:
-        check_restore_targets(root)
-        show({"action": "restore", "source": str(source), "target": str(root), "paths": list(ROOTS),
+        show({"action": "restore", "source": str(source), "target": str(root), "paths": list(roots),
               "enables_hooks": False})
         return
-    move_roots(source, root)
+    move_roots(source, root, roots)
     if not any(source.iterdir()):
         source.rmdir()
     if not any(parent.iterdir()):
         parent.rmdir()
-    print(f"Workspace records restored: {root / 'AGENT'}")
+    print(f"Workspace records restored: {root / agent.name}")
     print("Run init to enable client recording again.")
+
+
+def rebase_indexes(plan, source, target):
+    for name, kind in (("tasks.json", list), ("sessions.json", dict)):
+        path = source / "task_abstract" / name
+        before = plan.read(path)
+        view = installer.read_json(path, before, kind)
+        if kind is list:
+            rows = view
+        else:
+            rows = []
+            for session in view.values():
+                if not isinstance(session, dict) or not isinstance(session.get("entries"), list):
+                    raise installer.InstallError(f"Invalid session entries in {path}")
+                rows.extend(session["entries"])
+        for row in rows:
+            value = row.get("path") if isinstance(row, dict) else None
+            prefix, _, relative = value.partition("/") if isinstance(value, str) else ("", "", "")
+            if prefix not in (source.name, target.name) or not relative.startswith("task/") or not AGENT_FILES.fullmatch(relative):
+                raise installer.InstallError(f"Invalid generated task path in {path}")
+            row["path"] = f"{target.name}/{relative}"
+        plan.set(path, before, installer.json_bytes(view))
+
+
+def migrate(root, rollback, dry_run):
+    source = installer.state_directory(root)
+    target = root / (installer.LEGACY_DATA_DIR if rollback else installer.DATA_DIR)
+    manifest = validate_owned_state(root, source, archiving=False)
+    if source == target:
+        show({"action": "migrate", "state": "already_current", "data_directory": source.name})
+        return
+    if target.exists() or target.is_symlink():
+        raise installer.InstallError(f"Migration target already exists: {target}")
+    with idle_runtime(source):
+        if diagnostics.journal(root, source)["state"] == "inconsistent":
+            raise installer.InstallError("Workspace task journal is inconsistent; run doctor before migrating")
+        plan = installer.Plan(root)
+        identifier = manifest["workspace_id"]
+        for client, record in manifest["clients"].items():
+            instructions = root / installer.CLIENTS[client][1]
+            installer.update_instructions(plan, instructions, identifier, record, True, True, target.name,
+                                          moving_from=source.name)
+        rebase_indexes(plan, source, target)
+        runtime = root / ".workspace-agent"
+        installer.check_bundle(plan, runtime, manifest["bundle"], fresh=False, doctor=False)
+        marker = runtime / "install.json"
+        plan.set(marker, plan.read(marker), installer.json_bytes(manifest))
+        if not dry_run:
+            plan.apply(move=(source, target))
+        show({
+            "action": "migrate", "state": "preview" if dry_run else "migrated",
+            "source": str(source), "target": str(target), "workspace_id": identifier,
+            "updated_files": [path.relative_to(root).as_posix() for path in plan.changes],
+        })
 
 
 def show(result):
@@ -157,42 +214,50 @@ def inspect_workspace(root, limit):
 
 
 def initialize(root, args):
-    path = root / "AGENT" / overview.OVERVIEW
+    agent = installer.state_directory(root)
+    path = agent / overview.OVERVIEW
     plan = installer.Plan(root)
     prior = plan.read(path)
     marker, manifest = installer.load_manifest(
-        plan, root / ".workspace-agent/install.json", root / "AGENT/workspace.json"
+        plan, root / ".workspace-agent/install.json", agent / "workspace.json"
     )
-    if prior is not None and args.report and not args.refresh_overview:
-        raise installer.InstallError("Overview already exists. Use --refresh-overview to update a generated overview.")
     if prior is not None and args.refresh_overview and (
         marker is None or not overview.owned(path, manifest["workspace_id"])
     ):
         raise installer.InstallError("Overview contains manual edits or has no matching owner; preserve it before refreshing")
     body = None
-    if prior is None or args.refresh_overview:
+    tasks = []
+    if prior is None or args.refresh_overview or args.report is not None:
         inspection = inspect_workspace(root, args.history_limit)
-        body = overview.render(inspection, args.report)
+        report = overview.parse_report(args.report, inspection)
+        tasks = history.prepare(root, report)
+        if tasks and diagnostics.journal(root, agent)["state"] == "inconsistent":
+            raise installer.InstallError("Workspace task journal is inconsistent; run doctor before importing history")
+        if prior is None or args.refresh_overview:
+            body = overview.render(inspection, report)
     installer.manage(root, "init", args.clients)
+    if tasks:
+        print("Historical task import: " + json.dumps(history.apply(root, tasks), ensure_ascii=False))
     if body is not None:
         marker = diagnostics.read(root, ".workspace-agent/install.json", dict)
-        overview.save(root, marker["workspace_id"], body)
+        overview.save(root, path, marker["workspace_id"], body)
         print(f"Workspace overview saved: {path}")
     else:
         print(f"Retained existing overview: {path}")
 
 
 def preview_uninstall(root, archive_data):
+    agent = installer.state_directory(root)
     if archive_data:
-        validate_owned_state(root)
-        with idle_runtime(root):
+        validate_owned_state(root, agent)
+        with idle_runtime(agent):
             pass
     plan = installer.Plan(root)
     before, manifest = installer.load_manifest(
-        plan, root / ".workspace-agent/install.json", root / "AGENT/workspace.json"
+        plan, root / ".workspace-agent/install.json", agent / "workspace.json"
     )
     for client, record in manifest["clients"].items():
-        installer.integrate(plan, client, manifest["workspace_id"], record, install=False)
+        installer.integrate(plan, client, manifest["workspace_id"], record, False, agent.name)
     paths = [str(path.relative_to(root)) for path in plan.changes]
     if before is not None and manifest["clients"]:
         paths.append(".workspace-agent/install.json")
@@ -201,14 +266,14 @@ def preview_uninstall(root, archive_data):
         "workspace": str(root),
         "registered_clients": list(manifest["clients"]),
         "configuration_changes": sorted(set(paths)),
-        "archive_paths": list(ROOTS) if archive_data else [],
+        "archive_paths": [agent.name, ".workspace-agent"] if archive_data else [],
     })
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Initialize, diagnose, or retire the current workspace's AGENT records")
+    parser = argparse.ArgumentParser(description="Initialize, diagnose, migrate, or retire workspace records")
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "init", "doctor", "uninstall", "restore"):
+    for action in ("inspect", "init", "doctor", "migrate", "uninstall", "restore"):
         command = commands.add_parser(action)
         command.add_argument("--workspace", type=Path, default=Path.cwd())
         if action in ("inspect", "init"):
@@ -223,6 +288,9 @@ def main():
         elif action == "restore":
             command.add_argument("archive_name")
             command.add_argument("--dry-run", action="store_true")
+        elif action == "migrate":
+            command.add_argument("--dry-run", action="store_true")
+            command.add_argument("--rollback", action="store_true")
     args = parser.parse_args()
     try:
         target = args.workspace.expanduser().absolute()
@@ -234,7 +302,7 @@ def main():
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             mode = fcntl.LOCK_EX
-            if args.action == "uninstall" and args.archive_data:
+            if args.action == "migrate" or (args.action == "uninstall" and args.archive_data):
                 mode |= fcntl.LOCK_NB
             try:
                 fcntl.flock(fd, mode)
@@ -250,6 +318,8 @@ def main():
                 return 1 if result["status"] == "needs_attention" else 0
             elif args.action == "restore":
                 restore(root, args.archive_name, args.dry_run)
+            elif args.action == "migrate":
+                migrate(root, args.rollback, args.dry_run)
             elif args.action == "uninstall" and args.dry_run:
                 preview_uninstall(root, args.archive_data)
             elif args.action == "uninstall" and args.archive_data:

@@ -20,6 +20,8 @@ CLIENTS = {
     "codex": (".codex/hooks.json", "AGENTS.md", ("SessionStart", "UserPromptSubmit", "Stop", "Interrupt")),
     "claude": (".claude/settings.json", "CLAUDE.md", ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure")),
 }
+DATA_DIR = ".workspace-memory"
+LEGACY_DATA_DIR = "AGENT"
 AGENT_DIRS = ("task", "task_abstract", "path_index", "memory_index", "memory", "history-todo")
 INITIAL_DATA = {
     "task_abstract/tasks.json": [],
@@ -37,7 +39,7 @@ README = """# 项目工作区
 
 从项目根目录运行 `python3 .workspace-agent/workspace_agent.py --workspace . --help` 查看命令。
 """
-INSTRUCTIONS = """项目任务与跨会话记录见 `AGENT/README.md`。开始工作前查阅与当前请求相关的任务和记忆。将有依据、可复用的项目经验及用户纠正写入项目记忆。"""
+INSTRUCTIONS = """项目任务与跨会话记录见 `{directory}/README.md`。开始工作前查阅与当前请求相关的任务和记忆。将有依据、可复用的项目经验及用户纠正写入项目记忆。"""
 
 
 class InstallError(Exception):
@@ -58,6 +60,25 @@ def directory_exists(path: Path) -> bool:
     if not stat.S_ISDIR(mode):
         raise InstallError(f"Expected a real directory: {path}")
     return True
+
+
+def state_directory(project: Path) -> Path:
+    hidden = project / DATA_DIR
+    legacy = project / LEGACY_DATA_DIR
+    registration = legacy / "workspace.json"
+    if registration.exists() or registration.is_symlink():
+        if directory_exists(hidden):
+            raise InstallError(f"Both {hidden.name} and {legacy.name} exist in {project}")
+        directory_exists(legacy)
+        return legacy
+    directory_exists(hidden)
+    return hidden
+
+
+def has_registration(project: Path) -> bool:
+    return any((project / relative).is_file() for relative in (
+        ".workspace-agent/install.json", f"{DATA_DIR}/workspace.json", f"{LEGACY_DATA_DIR}/workspace.json",
+    ))
 
 
 def read_file(path: Path) -> File | None:
@@ -118,7 +139,7 @@ class Plan:
                 self.mkdir(path.parent)
             self.changes[path] = (before, after)
 
-    def apply(self) -> None:
+    def apply(self, *, move: tuple[Path, Path] | None = None) -> None:
         created = []
         changed = []
         try:
@@ -130,6 +151,11 @@ class Plan:
                     raise InstallError(f"File changed during installation: {path}")
                 changed.append(path)
                 replace_file(path, after)
+            if move is not None:
+                source, target = move
+                if target.exists() or target.is_symlink():
+                    raise InstallError(f"Migration target already exists: {target}")
+                source.rename(target)
         except (OSError, InstallError, KeyboardInterrupt) as error:
             failures = []
             for path in reversed(changed):
@@ -210,7 +236,7 @@ def load_manifest(plan: Plan, path: Path, registration: Path) -> tuple[File | No
     before = plan.read(path)
     workspace_file = plan.read(registration)
     if before is None:
-        if workspace_file is not None or plan.check_dir(path.parent):
+        if workspace_file is not None or plan.check_dir(path.parent) or plan.check_dir(registration.parent):
             raise InstallError(f"Existing workspace data has no recognized installer manifest: {path}")
         return None, {"schema_version": SCHEMA_VERSION, "workspace_id": str(uuid.uuid4()), "bundle": {}, "clients": {}}
 
@@ -343,7 +369,10 @@ def update_settings(plan: Plan, path: Path, client: str, record: dict, old_comma
         plan.set(path, before, data)
 
 
-def update_instructions(plan: Plan, path: Path, identifier: str, record: dict, owned: bool, install: bool) -> None:
+def update_instructions(
+    plan: Plan, path: Path, identifier: str, record: dict, owned: bool, install: bool,
+    data_directory: str, *, moving_from: str | None = None,
+) -> None:
     before = plan.read(path)
     data = before.data if before else b""
     newline = b"\r\n" if b"\r\n" in data else b"\n"
@@ -351,29 +380,37 @@ def update_instructions(plan: Plan, path: Path, identifier: str, record: dict, o
     end = f"<!-- workspace-agent:end {identifier} -->".encode()
     lines = data.splitlines(keepends=True)
     markers = [(index, line.rstrip(b"\r\n")) for index, line in enumerate(lines) if b"<!-- workspace-agent:" in line]
+    generated = INSTRUCTIONS.format(directory=data_directory).encode("utf-8")
     if markers:
         if not owned or [marker for _, marker in markers] != [start, end]:
             raise InstallError(f"Conflicting Workspace Agent markers in {path}")
-        if not install:
+        if not install or moving_from is not None:
             start_line, end_line = (index for index, _ in markers)
             body = b"".join(lines[start_line + 1:end_line])
-            generated = INSTRUCTIONS.encode("utf-8")
-            if body not in {generated + b"\n", generated + b"\r\n"}:
-                raise InstallError(f"Workspace Agent section was edited in {path}; move custom instructions outside its markers before uninstalling")
+            expected = INSTRUCTIONS.format(directory=moving_from or data_directory).encode("utf-8")
+            if body not in {expected + b"\n", expected + b"\r\n"}:
+                raise InstallError(f"Workspace Agent section was edited in {path}; move custom instructions outside its markers")
             prefix = b"".join(lines[:start_line])
             suffix = b"".join(lines[end_line + 1:])
-            if record["added_separator"] and not suffix and prefix.endswith(newline):
-                prefix = prefix[:-len(newline)]
-            remaining = prefix + suffix
-            plan.set(path, before, remaining if remaining or not record["created_instructions"] else None)
+            if moving_from is not None:
+                body_newline = body[len(expected):]
+                remaining = prefix + lines[start_line] + generated + body_newline + lines[end_line] + suffix
+                plan.set(path, before, remaining)
+            else:
+                if record["added_separator"] and not suffix and prefix.endswith(newline):
+                    prefix = prefix[:-len(newline)]
+                remaining = prefix + suffix
+                plan.set(path, before, remaining if remaining or not record["created_instructions"] else None)
     elif install:
+        if moving_from is not None:
+            raise InstallError(f"Missing Workspace Agent section in {path}; run init to repair it first")
         record["created_instructions"] = before is None
         record["added_separator"] = bool(data and not data.endswith((b"\n", b"\r")))
-        block = newline.join((start, INSTRUCTIONS.encode("utf-8"), end, b""))
+        block = newline.join((start, generated, end, b""))
         plan.set(path, before, data + (newline if record["added_separator"] else b"") + block)
 
 
-def integrate(plan: Plan, client: str, identifier: str, record: dict, install: bool) -> None:
+def integrate(plan: Plan, client: str, identifier: str, record: dict, install: bool, data_directory: str) -> None:
     settings, instructions, _ = CLIENTS[client]
     old_command = record.get("command")
     if install:
@@ -388,12 +425,14 @@ def integrate(plan: Plan, client: str, identifier: str, record: dict, install: b
             record.setdefault(flag, False)
         record.setdefault("created_events", [])
     update_settings(plan, plan.project / settings, client, record, old_command, install)
-    update_instructions(plan, plan.project / instructions, identifier, record, old_command is not None, install)
+    update_instructions(plan, plan.project / instructions, identifier, record, old_command is not None,
+                        install, data_directory)
 
 
 def manage(project: Path, action: str, requested_clients: list[str]) -> None:
     plan = Plan(project)
-    registration = project / "AGENT/workspace.json"
+    agent = state_directory(project)
+    registration = agent / "workspace.json"
     manifest_path = project / ".workspace-agent/install.json"
     before, manifest = load_manifest(plan, manifest_path, registration)
     clients = manifest["clients"]
@@ -403,7 +442,7 @@ def manage(project: Path, action: str, requested_clients: list[str]) -> None:
             print(f"No client integrations to remove in {project}")
             return
         for client, record in clients.items():
-            integrate(plan, client, identifier, record, install=False)
+            integrate(plan, client, identifier, record, False, agent.name)
         clients.clear()
         plan.set(manifest_path, before, json_bytes(manifest))
         plan.apply()
@@ -416,7 +455,7 @@ def manage(project: Path, action: str, requested_clients: list[str]) -> None:
     check_workspace(plan, registration, manifest, fresh=before is None, doctor=doctor)
     check_bundle(plan, manifest_path.parent, manifest["bundle"], fresh=before is None, doctor=doctor)
     for client in dict.fromkeys(clients if doctor else requested_clients):
-        integrate(plan, client, identifier, clients.setdefault(client, {}), install=True)
+        integrate(plan, client, identifier, clients.setdefault(client, {}), True, agent.name)
     if doctor:
         if plan.changes:
             drift = ", ".join(str(path.relative_to(project)) for path in plan.changes)

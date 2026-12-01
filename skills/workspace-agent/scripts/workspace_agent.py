@@ -15,6 +15,11 @@ import sys
 import tempfile
 import uuid
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # The installed runtime directory is part of the managed archive.
+
+from install_workspace import InstallError, has_registration, state_directory
+
 
 STATES = ("todo", "in_progress", "waiting", "blocked", "done")
 MAX_CONTEXT_BYTES = 3000
@@ -217,15 +222,33 @@ def overlap(query_terms, row):
     return 3 * len(query_terms & terms(primary)) + len(query_terms & terms(row.get("summary", "")))
 
 
+def local_path(root, value):
+    value = text_field(value, "workspace path", 450, True)
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("Workspace paths must be relative")
+    resolved = (root / path).resolve()
+    if not resolved.is_relative_to(root) or not resolved.exists():
+        raise ValueError("Workspace path must exist inside this workspace")
+    relative = resolved.relative_to(root)
+    for part in relative.parts:
+        name = part.casefold()
+        if name in {".ssh", ".git", ".gnupg", ".aws", "auth.json", "credentials.json"} or (
+            name == ".env" or name.startswith(".env.")
+        ):
+            raise ValueError("Sensitive paths cannot be registered")
+    return relative.as_posix()
+
+
 class Workspace:
     def __init__(self, root):
         self.root = root.resolve(strict=True)
-        self.agent = self.root / "AGENT"
+        self.agent = state_directory(self.root)
         self.workspace_id = self._registration_id()
 
     def _registration_id(self):
         if self.agent.is_symlink():
-            raise ValueError("AGENT must be a directory in the workspace")
+            raise ValueError("Workspace records must be in a real directory")
         manifest = read_json(self.file("workspace.json"))
         if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or not manifest.get("workspace_id"):
             raise ValueError("Unsupported workspace manifest")
@@ -234,12 +257,12 @@ class Workspace:
     def file(self, *parts):
         path = self.agent.joinpath(*parts)
         if not path.resolve().is_relative_to(self.agent):
-            raise ValueError("AGENT path leaves the workspace")
+            raise ValueError("Record path leaves the workspace data directory")
         return path
 
     @contextmanager
     def lock(self):
-        # Archive moves AGENT and its runtime lock, so take the project directory lock first.
+        # Lifecycle commands can move the data directory and its runtime lock.
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
@@ -258,7 +281,7 @@ class Workspace:
         for directory in (cwd, *cwd.parents):
             if directory == self.root:
                 return True
-            if (directory / "AGENT/workspace.json").is_file():
+            if has_registration(directory):
                 return False
         return False
 
@@ -450,23 +473,6 @@ class Workspace:
             "context": "\n".join([*parts, *path_segments]),
         }
 
-    def local_path(self, value):
-        value = text_field(value, "workspace path", 450, True)
-        path = Path(value)
-        if path.is_absolute() or ".." in path.parts:
-            raise ValueError("Workspace paths must be relative")
-        resolved = (self.root / path).resolve()
-        if not resolved.is_relative_to(self.root) or not resolved.exists():
-            raise ValueError("Workspace path must exist inside this workspace")
-        relative = resolved.relative_to(self.root)
-        for part in relative.parts:
-            name = part.casefold()
-            if name in {".ssh", ".git", ".gnupg", ".aws", "auth.json", "credentials.json"} or (
-                name == ".env" or name.startswith(".env.")
-            ):
-                raise ValueError("Sensitive paths cannot be registered")
-        return relative.as_posix()
-
     def normalize_paths(self, raw, evidence):
         paths = {}
         for value in evidence:
@@ -486,7 +492,7 @@ class Workspace:
                 key = ("ssh", host, path)
                 paths[key] = {"kind": "ssh", "path": path, "host": host, "purpose": purpose}
             else:
-                path = self.local_path(row.get("path"))
+                path = local_path(self.root, row.get("path"))
                 key = ("local", "", path)
                 paths[key] = {"kind": "local", "path": path, "purpose": purpose}
         return [{"id": "P-" + digest(*key)[:12].upper(), **row} for key, row in paths.items()]
@@ -501,7 +507,7 @@ class Workspace:
             title = text_field(row.get("title"), "memory title", 180, True)
             content = text_field(row.get("content"), "memory content", MAX_MEMORY_CONTENT_BYTES, True)
             source_paths = list(dict.fromkeys(
-                self.local_path(path) for path in items(row.get("evidence", evidence), "memory evidence", 5)
+                local_path(self.root, path) for path in items(row.get("evidence", evidence), "memory evidence", 5)
             ))
             supersedes = row.get("supersedes")
             if supersedes is not None:
@@ -526,8 +532,9 @@ class Workspace:
 
     def prepare_update(self, turn, reply):
         delta = parse_reply_update(reply)
-        if delta is None:
-            return None
+        return self.prepare_delta(turn, delta) if delta is not None else None
+
+    def prepare_delta(self, turn, delta):
         if ("task_id" in delta) == ("new_task" in delta):
             raise ValueError("Specify task_id or new_task")
         status = delta.get("status")
@@ -537,7 +544,7 @@ class Workspace:
         next_step = text_field(delta.get("next", ""), "next", 550)
         verification = text_field(delta.get("verification", ""), "verification", 450)
         evidence = list(dict.fromkeys(
-            self.local_path(path) for path in items(delta.get("evidence", []), "evidence", 5)
+            local_path(self.root, path) for path in items(delta.get("evidence", []), "evidence", 5)
         ))
         if status == "done" and not (evidence or verification):
             raise ValueError("A completed task needs evidence or a verification result")
@@ -654,6 +661,13 @@ class Workspace:
             write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
             last = sequence
 
+    def commit_update(self, record):
+        sequence = self.checkpoint() + 1
+        write_json(self.file("_journal", f"{sequence:016d}-{record['id']}.json"), record)
+        self.materialize(record)
+        self.project_views()
+        write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
+
     def save_update(self, turn, reply):
         journal = self.file("_journal")
         previous = next(journal.glob(f"*-{turn['id']}.json"), None)
@@ -662,11 +676,7 @@ class Workspace:
         record = self.prepare_update(turn, reply)
         if record is None or record == "conflict":
             return (record or "no_change"), turn["task_id"]
-        sequence = self.checkpoint() + 1
-        write_json(self.file("_journal", f"{sequence:016d}-{turn['id']}.json"), record)
-        self.materialize(record)
-        self.project_views()
-        write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
+        self.commit_update(record)
         return "applied", record["task_id"]
 
     def hook(self, client, payload):
@@ -689,7 +699,7 @@ class Workspace:
             if event == "SessionStart":
                 context = "Workspace Agent loads the relevant project records when you submit a request."
                 if self.file("OVERVIEW.md").is_file():
-                    context += " The sourced project overview is available at AGENT/OVERVIEW.md."
+                    context += f" The sourced project overview is available at {self.agent.name}/OVERVIEW.md."
             elif event == "UserPromptSubmit":
                 raw_query = payload.get("prompt") or ""
                 prompt_id = payload.get("message_id")
@@ -798,7 +808,7 @@ def rerank(query, candidates):
 
 def locate_workspace(cwd):
     for directory in (cwd, *cwd.parents):
-        if (directory / "AGENT/workspace.json").is_file():
+        if has_registration(directory):
             return directory
     installed = Path(__file__).resolve().parent
     if installed.name == ".workspace-agent":
@@ -849,7 +859,7 @@ def main():
                     if args.command == "prepare-selection":
                         write_json(path, {"signature": selection_signature(task_id, candidates), "picks": args.picks})
         print(json.dumps(response, ensure_ascii=False))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (InstallError, OSError, ValueError, KeyError, TypeError) as exc:
         if args.command != "hook":
             parser.exit(1, f"Workspace Agent: {exc}\n")
         print(json.dumps({"systemMessage": f"Workspace Agent could not process the hook: {type(exc).__name__}"}))
