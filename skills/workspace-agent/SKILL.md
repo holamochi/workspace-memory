@@ -1,6 +1,6 @@
 ---
 name: workspace-agent
-description: 初始化、迁移、诊断、停用或恢复项目的 Workspace Agent。用于从同一工作区的历史整理概览和有据可查的任务，或管理 Codex 与 Claude/DeepSeek 在 .workspace-memory/ 中共用的进展、路径和记忆。
+description: 初始化、迁移、诊断、停用或恢复项目的 Workspace Agent，也可按需用 board 打开本地任务看板。用于从同一工作区的历史整理概览和任务，或管理 Codex 与 Claude/DeepSeek 在 .workspace-memory/ 中共用的进展、路径和记忆。
 ---
 
 # Workspace Agent
@@ -8,6 +8,18 @@ description: 初始化、迁移、诊断、停用或恢复项目的 Workspace Ag
 首次初始化使用 `.workspace-memory/`。项目钩子按请求读取相关任务、路径和记忆，并保存后续进展。已有 `AGENT/` 的工作区可用原布局运行或显式迁移。
 
 用 `python3 "<本技能路径>/scripts/workspace_control.py" <参数> --workspace "<项目根目录>"`。目标使用用户指定的项目根目录；多根项目先用会话和工作区信息定位目标。脚本依赖 macOS 或 Linux 的 Python 3.9+。
+
+## 本地任务看板
+
+用户请求 `$workspace-agent board`、打开项目看板或只读查看看板时，按需启动看板。日常项目会话按「会话启动」读取记忆。
+
+以用户指定的项目根目录为准。未指定时，用「会话启动」的只读探测定位当前项目；缺失记录时沿用该节的初始化确认规则。若同一项目和读写模式已有看板，核对服务的工作区路径和地址后复用。
+
+```sh
+python3 -B "<本技能路径>/scripts/workspace_dashboard.py" --workspace "<项目根目录>"
+```
+
+需要只读时加 `--read-only`。未指定端口且默认端口被其他服务占用时加 `--port 0`。在会话中把看板保留为用户可访问的运行进程，确认脚本输出的本机地址能访问后，返回该地址和停止方式。
 
 ## 会话启动
 

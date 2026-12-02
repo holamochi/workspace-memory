@@ -110,6 +110,14 @@ python3 .workspace-agent/workspace_agent.py candidates "安装验收"
 
 可在本地回环地址启动单项目 HTML 看板，查看当前正式任务的进度分布、筛选搜索与详情，并更新任务状态、下一步与核验依据，同时在独立页签只读浏览已分离的历史归档快照。写回复用现有事务锁、版本校验和账本，客户端钩子会直接看到最新进展。
 
+在项目会话里发送下面这句，按需打开看板。已在同一项目以同一模式运行的看板可直接复用。
+
+```text
+用 $workspace-agent board 打开当前项目看板
+```
+
+也可从终端手动启动。
+
 ```sh
 python3 skills/workspace-agent/scripts/workspace_dashboard.py --workspace "/absolute/path/to/your/project"
 ```
