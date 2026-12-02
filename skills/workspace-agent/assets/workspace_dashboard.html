@@ -1,0 +1,2935 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="workspace-token" content="__DASHBOARD_TOKEN__">
+  <title>Workspace Memory 任务看板</title>
+  <style nonce="__CSP_NONCE__">
+    :root {
+      --bg: #f5f6f3;
+      --surface: #ffffff;
+      --surface-subtle: #f9faf8;
+      --surface-hover: #f2f5f3;
+      --border: #dfe4df;
+      --border-strong: #c7d0c9;
+      --ink: #17201c;
+      --ink-secondary: #4e5b54;
+      --ink-muted: #6f7c75;
+      --accent: #0f6b66;
+      --accent-hover: #0b5652;
+      --accent-soft: #e6f3f1;
+      --accent-ring: rgba(15, 107, 102, 0.24);
+
+      --st-in_progress: #0f6b66;
+      --st-in_progress-bg: #e4f3f1;
+      --st-blocked: #be3a2b;
+      --st-blocked-bg: #fcebe9;
+      --st-waiting: #9d5e0a;
+      --st-waiting-bg: #fcf3e1;
+      --st-todo: #495968;
+      --st-todo-bg: #ecf0f4;
+      --st-done: #1e7845;
+      --st-done-bg: #e7f5ec;
+
+      --danger: #b42d22;
+      --danger-bg: #fdf0ef;
+      --danger-border: #efc6c2;
+      --warn: #8c5308;
+      --warn-bg: #fef7e8;
+      --warn-border: #edd39c;
+      --ok: #1b6d3f;
+      --ok-bg: #eaf6ef;
+      --ok-border: #bfe3cd;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --shadow-drawer: -12px 0 32px rgba(23, 32, 28, 0.08);
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    /* Top bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .project-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 280px;
+    }
+
+    .meta-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .meta-tag.readonly {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+
+    .nav-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .nav-tab {
+      border: 0;
+      background: transparent;
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .nav-tab:hover {
+      color: var(--ink);
+    }
+
+    .nav-tab[aria-selected="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(23, 32, 28, 0.08);
+    }
+
+    .tab-count {
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg);
+      color: var(--ink-muted);
+    }
+
+    .nav-tab[aria-selected="true"] .tab-count {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .shortcut-hint {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: #aeb9b1;
+    }
+
+    .btn:disabled {
+      opacity: 0.52;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--ink-secondary);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--ink);
+      border-color: transparent;
+    }
+
+    /* Main container */
+    .shell {
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 18px 20px 32px;
+    }
+
+    .banner {
+      padding: 11px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+
+    .banner.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+
+    .banner.error {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .banner.info {
+      background: var(--accent-soft);
+      border-color: #bddcd8;
+      color: #0d5753;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Overview card */
+    .overview-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      margin-bottom: 16px;
+    }
+
+    .overview-grid {
+      display: grid;
+      grid-template-columns: minmax(250px, 1.1fr) minmax(0, 2fr);
+      gap: 20px;
+      align-items: center;
+    }
+
+    .progress-hero {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .progress-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .progress-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+
+    .progress-scope {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .progress-numbers {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .progress-pct {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+
+    .progress-fraction {
+      font-size: 14px;
+      color: var(--ink-secondary);
+      font-weight: 550;
+    }
+
+    .progress-track {
+      height: 10px;
+      border-radius: 999px;
+      background: #eaeeea;
+      overflow: hidden;
+      display: flex;
+      gap: 1px;
+    }
+
+    .progress-seg {
+      height: 100%;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+      transition: opacity 0.15s ease, width 0.25s ease;
+    }
+
+    .progress-seg:hover {
+      opacity: 0.85;
+    }
+
+    .progress-seg.done { background: var(--st-done); }
+    .progress-seg.in_progress { background: var(--st-in_progress); }
+    .progress-seg.blocked { background: var(--st-blocked); }
+    .progress-seg.waiting { background: var(--st-waiting); }
+    .progress-seg.todo { background: #a8b5c0; }
+
+    .progress-footnote {
+      font-size: 12px;
+      color: var(--ink-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .status-cards {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .status-card {
+      text-align: left;
+      padding: 11px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      position: relative;
+      transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+    }
+
+    .status-card:hover {
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+
+    .status-card[aria-pressed="true"] {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-ring);
+    }
+
+    .status-card.emphasis-in_progress {
+      border-left: 3px solid var(--st-in_progress);
+    }
+
+    .status-card.emphasis-blocked {
+      border-left: 3px solid var(--st-blocked);
+    }
+
+    .status-card.emphasis-blocked.has-items {
+      background: #fff7f6;
+      border-color: #f0c9c4;
+      border-left: 3px solid var(--st-blocked);
+    }
+
+    .status-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      font-weight: 550;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .dot-in_progress { background: var(--st-in_progress); }
+    .dot-blocked { background: var(--st-blocked); }
+    .dot-waiting { background: var(--st-waiting); }
+    .dot-todo { background: var(--st-todo); }
+    .dot-done { background: var(--st-done); }
+
+    .status-card-count {
+      font-size: 24px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15;
+    }
+
+    .status-card.emphasis-blocked.has-items .status-card-count {
+      color: var(--st-blocked);
+    }
+
+    .status-card-share {
+      font-size: 11px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Filter toolbar */
+    .toolbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .toolbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .search-box {
+      position: relative;
+      flex: 1 1 260px;
+      max-width: 440px;
+    }
+
+    .search-input {
+      width: 100%;
+      padding: 7px 32px 7px 11px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      font-size: 13px;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .search-input:focus {
+      background: var(--surface);
+      border-color: var(--accent);
+      outline: none;
+      box-shadow: 0 0 0 2px var(--accent-ring);
+    }
+
+    .search-clear {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      cursor: pointer;
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .search-clear:hover {
+      background: var(--surface-hover);
+      color: var(--ink);
+    }
+
+    .filter-pills {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .filter-pill {
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+
+    .filter-pill:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .filter-pill[aria-pressed="true"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .view-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .select-control {
+      padding: 5px 9px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+
+    .toggle-btn {
+      padding: 5px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+
+    .toggle-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: #9ccac5;
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Split layout */
+    .workspace-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      align-items: start;
+    }
+
+    .workspace-split.has-detail {
+      grid-template-columns: minmax(0, 1fr) 440px;
+    }
+
+    .list-pane {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 0;
+      border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+      overflow: hidden;
+      min-height: 300px;
+    }
+
+    .workspace-split.has-detail .list-pane {
+      border-bottom-right-radius: 0;
+    }
+
+    .list-head {
+      display: grid;
+      grid-template-columns: 96px minmax(180px, 1.15fr) minmax(180px, 1.35fr) minmax(160px, 1.1fr);
+      gap: 12px;
+      padding: 9px 16px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .group-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 16px;
+      background: #f3f6f4;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--ink-secondary);
+    }
+
+    .group-count {
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+
+    .task-row {
+      display: grid;
+      grid-template-columns: 96px minmax(180px, 1.15fr) minmax(180px, 1.35fr) minmax(160px, 1.1fr);
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid #edf0ed;
+      align-items: start;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+
+    .task-row:hover {
+      background: var(--surface-hover);
+    }
+
+    .task-row.selected {
+      background: var(--accent-soft);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+
+    .task-row:focus-visible {
+      outline-offset: -2px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      width: fit-content;
+    }
+
+    .status-pill.in_progress { background: var(--st-in_progress-bg); color: var(--st-in_progress); }
+    .status-pill.blocked { background: var(--st-blocked-bg); color: var(--st-blocked); }
+    .status-pill.waiting { background: var(--st-waiting-bg); color: var(--st-waiting); }
+    .status-pill.todo { background: var(--st-todo-bg); color: var(--st-todo); }
+    .status-pill.done { background: var(--st-done-bg); color: var(--st-done); }
+
+    .cell-title-main {
+      font-weight: 600;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
+    .cell-aliases {
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--ink-muted);
+      word-break: break-word;
+    }
+
+    .cell-clamp {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+
+    .cell-empty {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-style: italic;
+    }
+
+    /* Pagination */
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 16px;
+      background: var(--surface-subtle);
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      flex-wrap: wrap;
+    }
+
+    .pager-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Empty / loading / error states */
+    .state-box {
+      padding: 46px 24px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink-secondary);
+    }
+
+    .state-title {
+      font-size: 15px;
+      font-weight: 650;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .state-desc {
+      margin: 0;
+      max-width: 440px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .loading-line {
+      height: 14px;
+      border-radius: 6px;
+      background: linear-gradient(90deg, #ecefec 25%, #f5f7f5 50%, #ecefec 75%);
+      background-size: 200% 100%;
+      animation: shimmer 1.2s infinite;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    .skeleton-list {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Detail Peek panel */
+    .detail-backdrop {
+      display: none;
+    }
+
+    .detail-pane {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 0;
+      border-left: 0;
+      border-radius: 0 0 var(--radius-lg) 0;
+      position: sticky;
+      top: 57px;
+      max-height: calc(100vh - 76px);
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .detail-header {
+      padding: 16px 18px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      z-index: 5;
+    }
+
+    .detail-title {
+      margin: 6px 0 0;
+      font-size: 16px;
+      font-weight: 650;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .detail-meta-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .detail-time {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .detail-body {
+      padding: 16px 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .detail-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .section-label {
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--ink-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .required-tag {
+      font-size: 11px;
+      color: var(--danger);
+      font-weight: 600;
+    }
+
+    .detail-text-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid #e7ece8;
+      font-size: 13px;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .recent-item {
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid #e7ece8;
+      font-size: 13px;
+    }
+
+    .recent-client {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      margin-bottom: 3px;
+    }
+
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .mono-chip {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: var(--radius-sm);
+      background: #f0f3f1;
+      border: 1px solid var(--border);
+      color: var(--ink-secondary);
+      word-break: break-all;
+    }
+
+    .path-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .path-row {
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid #e7ece8;
+      font-size: 12px;
+    }
+
+    .path-label {
+      font-family: var(--font-mono);
+      color: var(--ink);
+      word-break: break-all;
+    }
+
+    .path-purpose {
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    /* Form */
+    .edit-divider {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 2px 0;
+    }
+
+    .status-radio-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 5px;
+    }
+
+    .status-choice {
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      padding: 6px 4px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      text-align: center;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .status-choice:hover {
+      background: var(--surface-hover);
+      color: var(--ink);
+    }
+
+    .status-choice[aria-checked="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 650;
+    }
+
+    .field-textarea, .field-input {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      font-size: 13px;
+      line-height: 1.5;
+      resize: vertical;
+    }
+
+    .field-textarea:focus, .field-input:focus {
+      border-color: var(--accent);
+      outline: none;
+      box-shadow: 0 0 0 2px var(--accent-ring);
+    }
+
+    .field-textarea.invalid {
+      border-color: var(--danger);
+      box-shadow: 0 0 0 2px rgba(180, 45, 34, 0.15);
+    }
+
+    .field-hint {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .field-hint.error {
+      color: var(--danger);
+    }
+
+    .feedback-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      border: 1px solid var(--border);
+    }
+
+    .feedback-box.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok);
+    }
+
+    .feedback-box.error {
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .feedback-box.conflict {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .server-compare {
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      background: #ffffff;
+      border: 1px solid var(--warn-border);
+      color: var(--ink);
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .form-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 4px;
+    }
+
+    /* Archive view */
+    .archive-picker {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .archive-picker-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .archive-picker-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+
+    .archive-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 10px;
+    }
+
+    .archive-card {
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .archive-card:hover {
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+
+    .archive-card[aria-pressed="true"] {
+      background: var(--surface);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-ring);
+    }
+
+    .archive-card.invalid {
+      cursor: default;
+      background: var(--danger-bg);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .archive-card-name {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      word-break: break-all;
+    }
+
+    .archive-card-time {
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--ink);
+    }
+
+    .archive-card-stats {
+      font-size: 12px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Responsive */
+    @media (max-width: 1080px) {
+      .overview-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .workspace-split.has-detail {
+        grid-template-columns: 1fr;
+      }
+
+      .workspace-split.has-detail .list-pane {
+        border-bottom-right-radius: var(--radius-lg);
+      }
+
+      .detail-backdrop.open {
+        display: block;
+        position: fixed;
+        inset: 0;
+        background: rgba(23, 32, 28, 0.34);
+        z-index: 40;
+      }
+
+      .detail-pane {
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        width: min(460px, 100vw);
+        max-height: 100vh;
+        border-radius: 0;
+        border-left: 1px solid var(--border);
+        box-shadow: var(--shadow-drawer);
+        z-index: 50;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .topbar-inner {
+        padding: 10px 14px;
+      }
+
+      .shell {
+        padding: 14px 12px 28px;
+      }
+
+      .shortcut-hint {
+        display: none;
+      }
+
+      .status-cards {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .list-head {
+        display: none;
+      }
+
+      .task-row {
+        grid-template-columns: 1fr;
+        gap: 6px;
+        padding: 12px 14px;
+      }
+
+      .status-radio-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <h1 class="project-title" id="projectName">加载中…</h1>
+        <span class="meta-tag readonly hidden" id="modeTag"></span>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="看板视图">
+        <button class="nav-tab" id="tabCurrent" role="tab" aria-selected="true" aria-controls="panelCurrent" type="button">
+          <span>当前任务</span>
+          <span class="tab-count" id="tabCurrentCount">0</span>
+        </button>
+        <button class="nav-tab" id="tabArchives" role="tab" aria-selected="false" aria-controls="panelArchives" type="button">
+          <span>归档快照</span>
+          <span class="tab-count" id="tabArchiveCount">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span class="shortcut-hint">/ 搜索 · Esc 关闭详情</span>
+        <button class="btn" id="refreshBtn" type="button">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div class="banner hidden" id="globalBanner" role="status">
+      <span id="globalBannerText"></span>
+      <button class="btn btn-ghost hidden" id="globalBannerAction" type="button"></button>
+    </div>
+
+    <!-- Current workspace tab -->
+    <section id="panelCurrent" role="tabpanel" aria-labelledby="tabCurrent">
+      <section class="overview-panel" aria-label="当前工作区进度总览">
+        <div class="overview-grid">
+          <div class="progress-hero">
+            <div class="progress-header">
+              <span class="progress-label">总体完成进度</span>
+              <span class="progress-scope">仅统计正式当前任务</span>
+            </div>
+            <div class="progress-numbers">
+              <span class="progress-pct" id="ovPct">0%</span>
+              <span class="progress-fraction" id="ovFraction">0 / 0 已完成</span>
+            </div>
+            <div class="progress-track" id="ovTrack" aria-label="任务状态占比"></div>
+            <div class="progress-footnote" id="ovFootnote"></div>
+          </div>
+
+          <div class="status-cards" id="ovStatusCards" aria-label="按状态筛选任务"></div>
+        </div>
+      </section>
+
+      <section class="toolbar" aria-label="当前任务筛选与视图">
+        <div class="toolbar-row">
+          <div class="search-box">
+            <label class="sr-only" for="currentSearch">搜索标题、别名或下一步</label>
+            <input class="search-input" id="currentSearch" type="search" placeholder="搜索标题、别名或下一步…" autocomplete="off">
+            <button class="search-clear hidden" id="currentSearchClear" type="button" aria-label="清除搜索">×</button>
+          </div>
+          <div class="view-controls">
+            <label class="sr-only" for="currentSort">排序方式</label>
+            <select class="select-control" id="currentSort">
+              <option value="priority">按进度优先级</option>
+              <option value="title">按标题排序</option>
+              <option value="status">按流程顺序</option>
+            </select>
+            <button class="toggle-btn" id="currentGroupToggle" type="button" aria-pressed="true">按状态分组</button>
+            <button class="btn btn-ghost hidden" id="currentResetFilters" type="button">重置筛选</button>
+          </div>
+        </div>
+        <div class="toolbar-row">
+          <div class="filter-pills" id="currentFilterPills" role="group" aria-label="状态过滤"></div>
+          <span class="field-hint" id="currentResultMeta"></span>
+        </div>
+      </section>
+
+      <div class="workspace-split" id="currentSplit">
+        <div class="list-pane">
+          <div class="list-head" aria-hidden="true">
+            <span>状态</span>
+            <span>任务标题</span>
+            <span>现在进展</span>
+            <span>下一步</span>
+          </div>
+          <div id="currentListBody" role="list"></div>
+          <div class="pager hidden" id="currentPager">
+            <span id="currentPagerInfo"></span>
+            <div class="pager-controls">
+              <label class="sr-only" for="currentPageSize">每页条数</label>
+              <select class="select-control" id="currentPageSize">
+                <option value="20">20 条/页</option>
+                <option value="50" selected>50 条/页</option>
+                <option value="100">100 条/页</option>
+              </select>
+              <button class="btn" id="currentPrevPage" type="button">上一页</button>
+              <button class="btn" id="currentNextPage" type="button">下一页</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="detail-backdrop" id="currentBackdrop"></div>
+        <aside class="detail-pane hidden" id="currentDetailPane" aria-label="任务详情"></aside>
+      </div>
+    </section>
+
+    <!-- Archives tab -->
+    <section id="panelArchives" class="hidden" role="tabpanel" aria-labelledby="tabArchives">
+      <div class="banner info" role="note">
+        <span>归档快照保存当时的任务状态，支持只读查看。</span>
+      </div>
+
+      <section class="archive-picker" aria-label="选择归档快照">
+        <div class="archive-picker-head">
+          <h2 class="archive-picker-title">已分离的归档快照</h2>
+          <span class="field-hint" id="archivePickerMeta"></span>
+        </div>
+        <div id="archivePickerBody"></div>
+      </section>
+
+      <div id="archiveContentArea" class="hidden">
+        <section class="toolbar" aria-label="归档任务筛选">
+          <div class="toolbar-row">
+            <div class="search-box">
+              <label class="sr-only" for="archiveSearch">搜索归档任务</label>
+              <input class="search-input" id="archiveSearch" type="search" placeholder="搜索快照内的标题、别名或下一步…" autocomplete="off">
+              <button class="search-clear hidden" id="archiveSearchClear" type="button" aria-label="清除搜索">×</button>
+            </div>
+            <div class="view-controls">
+              <label class="sr-only" for="archiveSort">归档排序方式</label>
+              <select class="select-control" id="archiveSort">
+                <option value="priority">按进度优先级</option>
+                <option value="title">按标题排序</option>
+                <option value="status">按流程顺序</option>
+              </select>
+              <button class="toggle-btn" id="archiveGroupToggle" type="button" aria-pressed="true">按状态分组</button>
+              <button class="btn btn-ghost hidden" id="archiveResetFilters" type="button">重置筛选</button>
+            </div>
+          </div>
+          <div class="toolbar-row">
+            <div class="filter-pills" id="archiveFilterPills" role="group" aria-label="归档状态过滤"></div>
+            <span class="field-hint" id="archiveResultMeta"></span>
+          </div>
+        </section>
+
+        <div class="workspace-split" id="archiveSplit">
+          <div class="list-pane">
+            <div class="list-head" aria-hidden="true">
+              <span>状态</span>
+              <span>任务标题</span>
+              <span>现在进展</span>
+              <span>下一步</span>
+            </div>
+            <div id="archiveListBody" role="list"></div>
+            <div class="pager hidden" id="archivePager">
+              <span id="archivePagerInfo"></span>
+              <div class="pager-controls">
+                <label class="sr-only" for="archivePageSize">归档每页条数</label>
+                <select class="select-control" id="archivePageSize">
+                  <option value="20">20 条/页</option>
+                  <option value="50" selected>50 条/页</option>
+                  <option value="100">100 条/页</option>
+                </select>
+                <button class="btn" id="archivePrevPage" type="button">上一页</button>
+                <button class="btn" id="archiveNextPage" type="button">下一页</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="detail-backdrop" id="archiveBackdrop"></div>
+          <aside class="detail-pane hidden" id="archiveDetailPane" aria-label="归档任务详情"></aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script nonce="__CSP_NONCE__">
+    (() => {
+      "use strict";
+
+      const TOKEN = document.querySelector('meta[name="workspace-token"]')?.content || "";
+      const STATUS_ORDER = ["in_progress", "blocked", "waiting", "todo", "done"];
+      const EDIT_STATUS_ORDER = ["todo", "in_progress", "waiting", "blocked", "done"];
+      const EDIT_FIELDS = ["status", "next", "verification"];
+      const STATUS_LABELS = {
+        todo: "待办",
+        in_progress: "进行中",
+        waiting: "等待中",
+        blocked: "阻塞",
+        done: "已完成",
+      };
+      const FILTER_OPTIONS = [
+        { key: "incomplete", label: "未完成" },
+        { key: "in_progress", label: "进行中" },
+        { key: "blocked", label: "阻塞" },
+        { key: "waiting", label: "等待中" },
+        { key: "todo", label: "待办" },
+        { key: "done", label: "已完成" },
+        { key: "all", label: "全部状态" },
+      ];
+      const CLIENT_LABELS = {
+        codex: "Codex",
+        claude: "Claude",
+        history: "历史导入",
+        dashboard: "看板",
+      };
+
+      const state = {
+        tab: "current",
+        overview: null,
+        initializedTab: false,
+        current: {
+          status: "incomplete",
+          q: "",
+          sort: "priority",
+          grouped: true,
+          page: 1,
+          pageSize: 50,
+          loading: false,
+          error: null,
+          data: null,
+          listRequest: 0,
+          selectedId: null,
+          detailRequest: 0,
+          detailLoading: false,
+          detailError: null,
+          detail: null,
+          draft: null,
+          dirty: false,
+          saving: false,
+          feedback: null,
+          conflictLatest: null,
+        },
+        archive: {
+          loadingList: false,
+          listError: null,
+          catalog: null,
+          selectedArchive: null,
+          status: "all",
+          q: "",
+          sort: "priority",
+          grouped: true,
+          page: 1,
+          pageSize: 50,
+          loadingTasks: false,
+          tasksError: null,
+          data: null,
+          listRequest: 0,
+          selectedTaskId: null,
+          detailRequest: 0,
+          detailLoading: false,
+          detailError: null,
+          detail: null,
+        },
+      };
+
+      const el = (tag, className, text) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      };
+
+      const clearNode = (node) => {
+        while (node.firstChild) node.removeChild(node.firstChild);
+      };
+
+      const formatTime = (iso) => {
+        if (!iso) return "";
+        const parsed = new Date(iso);
+        if (Number.isNaN(parsed.getTime())) return iso;
+        return parsed.toLocaleString("zh-CN", {
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+      };
+
+      const utf8Bytes = (str) => new TextEncoder().encode(str || "").length;
+
+      async function apiGet(url) {
+        const res = await fetch(url, {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        });
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {
+          body = null;
+        }
+        if (!res.ok) {
+          const err = new Error(body?.message || "请求失败，请稍后重试");
+          err.status = res.status;
+          err.code = body?.error || "request_failed";
+          err.body = body;
+          throw err;
+        }
+        return body;
+      }
+
+      async function apiPatch(url, payload) {
+        const res = await fetch(url, {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-Workspace-Token": TOKEN,
+          },
+          body: JSON.stringify(payload),
+        });
+        let body = null;
+        try {
+          body = await res.json();
+        } catch {
+          body = null;
+        }
+        if (!res.ok) {
+          const err = new Error(body?.message || "保存失败，请稍后重试");
+          err.status = res.status;
+          err.code = body?.error || "request_failed";
+          err.body = body;
+          throw err;
+        }
+        return body;
+      }
+
+      function createStatusPill(status) {
+        const pill = el("span", `status-pill ${status}`);
+        pill.appendChild(el("span", `status-dot dot-${status}`));
+        pill.appendChild(document.createTextNode(STATUS_LABELS[status] || status));
+        return pill;
+      }
+
+      function renderSkeleton(container, rows = 5) {
+        clearNode(container);
+        const wrap = el("div", "skeleton-list");
+        for (let i = 0; i < rows; i++) {
+          const line = el("div", "loading-line");
+          line.style.width = `${72 + ((i * 11) % 24)}%`;
+          wrap.appendChild(line);
+        }
+        container.appendChild(wrap);
+      }
+
+      function renderStateBox(container, title, desc, actionLabel, onAction) {
+        clearNode(container);
+        const box = el("div", "state-box");
+        box.appendChild(el("p", "state-title", title));
+        if (desc) box.appendChild(el("p", "state-desc", desc));
+        if (actionLabel && onAction) {
+          const btn = el("button", "btn", actionLabel);
+          btn.type = "button";
+          btn.addEventListener("click", onAction);
+          box.appendChild(btn);
+        }
+        container.appendChild(box);
+      }
+
+      function setTab(nextTab) {
+        state.tab = nextTab;
+        const isCurrent = nextTab === "current";
+        document.getElementById("tabCurrent").setAttribute("aria-selected", String(isCurrent));
+        document.getElementById("tabArchives").setAttribute("aria-selected", String(!isCurrent));
+        document.getElementById("panelCurrent").classList.toggle("hidden", !isCurrent);
+        document.getElementById("panelArchives").classList.toggle("hidden", isCurrent);
+        if (!isCurrent && !state.archive.catalog && !state.archive.loadingList) {
+          loadArchives();
+        }
+      }
+
+      function renderOverview() {
+        const ov = state.overview;
+        if (!ov) return;
+
+        document.getElementById("projectName").textContent = ov.project_name || "工作区";
+        document.title = `${ov.project_name || "工作区"} · Workspace Memory 看板`;
+
+        const modeTag = document.getElementById("modeTag");
+        if (ov.read_only) {
+          modeTag.textContent = "只读预览";
+          modeTag.classList.remove("hidden");
+        } else if (ov.workspace_state === "detached") {
+          modeTag.textContent = "已停用・只读";
+          modeTag.classList.remove("hidden");
+        } else if (ov.workspace_state === "archives_only") {
+          modeTag.textContent = "仅归档快照";
+          modeTag.classList.remove("hidden");
+        } else {
+          modeTag.classList.add("hidden");
+        }
+
+        document.getElementById("tabCurrentCount").textContent = String(ov.summary.total);
+        document.getElementById("tabArchiveCount").textContent = String(ov.archive_summary.valid_count);
+
+        const banner = document.getElementById("globalBanner");
+        const bannerText = document.getElementById("globalBannerText");
+        const bannerAction = document.getElementById("globalBannerAction");
+        banner.className = "banner hidden";
+        bannerAction.classList.add("hidden");
+        bannerAction.onclick = null;
+
+        if (ov.notice) {
+          banner.classList.remove("hidden");
+          if (ov.workspace_state === "damaged") {
+            banner.classList.add("error");
+          } else if (ov.workspace_state === "archives_only") {
+            banner.classList.add("info");
+            bannerAction.textContent = "前往归档快照";
+            bannerAction.classList.remove("hidden");
+            bannerAction.onclick = () => setTab("archives");
+          } else {
+            banner.classList.add("warn");
+          }
+          bannerText.textContent = ov.notice;
+        }
+
+        const { total, done, incomplete, completion_rate, counts, to_verify_count } = ov.summary;
+        document.getElementById("ovPct").textContent = total ? `${completion_rate}%` : "0%";
+        document.getElementById("ovFraction").textContent = `${done} / ${total} 已完成`;
+
+        const track = document.getElementById("ovTrack");
+        clearNode(track);
+        const barOrder = ["done", "in_progress", "blocked", "waiting", "todo"];
+        for (const key of barOrder) {
+          const count = counts[key] || 0;
+          if (!count || !total) continue;
+          const seg = el("button", `progress-seg ${key}`);
+          seg.type = "button";
+          seg.style.width = `${(count / total) * 100}%`;
+          seg.title = `${STATUS_LABELS[key]}：${count} 项（点击筛选）`;
+          seg.setAttribute("aria-label", `筛选${STATUS_LABELS[key]}任务，共 ${count} 项`);
+          seg.addEventListener("click", () => toggleCurrentStatusFilter(key));
+          track.appendChild(seg);
+        }
+
+        const footnote = document.getElementById("ovFootnote");
+        clearNode(footnote);
+        footnote.appendChild(el("span", "", `未完成 ${incomplete} 项`));
+        if (to_verify_count > 0) {
+          footnote.appendChild(el("span", "", `待核实事项 ${to_verify_count} 项（不计入分母）`));
+        }
+        if (ov.archive_summary.valid_count > 0) {
+          footnote.appendChild(el("span", "", `归档快照 ${ov.archive_summary.valid_count} 份（独立计算）`));
+        }
+
+        const cards = document.getElementById("ovStatusCards");
+        clearNode(cards);
+        for (const key of STATUS_ORDER) {
+          const count = counts[key] || 0;
+          const share = total ? Math.round((count / total) * 100) : 0;
+          const card = el("button", `status-card emphasis-${key}${count > 0 ? " has-items" : ""}`);
+          card.type = "button";
+          card.setAttribute("aria-pressed", String(state.current.status === key));
+          card.addEventListener("click", () => toggleCurrentStatusFilter(key));
+
+          const head = el("div", "status-card-head");
+          head.appendChild(el("span", "", STATUS_LABELS[key]));
+          head.appendChild(el("span", `status-dot dot-${key}`));
+          card.appendChild(head);
+          card.appendChild(el("div", "status-card-count", String(count)));
+          card.appendChild(el("div", "status-card-share", total ? `占 ${share}%` : "暂无"));
+          cards.appendChild(card);
+        }
+      }
+
+      function toggleCurrentStatusFilter(statusKey) {
+        state.current.status = state.current.status === statusKey ? "incomplete" : statusKey;
+        state.current.page = 1;
+        renderOverview();
+        renderFilterPills("current");
+        loadCurrentTasks();
+      }
+
+      function renderFilterPills(scope) {
+        const isCurrent = scope === "current";
+        const model = isCurrent ? state.current : state.archive;
+        const container = document.getElementById(isCurrent ? "currentFilterPills" : "archiveFilterPills");
+        clearNode(container);
+
+        const options = isCurrent
+          ? FILTER_OPTIONS
+          : [
+              { key: "all", label: "全部状态" },
+              { key: "incomplete", label: "未完成" },
+              { key: "in_progress", label: "进行中" },
+              { key: "blocked", label: "阻塞" },
+              { key: "waiting", label: "等待中" },
+              { key: "todo", label: "待办" },
+              { key: "done", label: "已完成" },
+            ];
+
+        for (const opt of options) {
+          const btn = el("button", "filter-pill", opt.label);
+          btn.type = "button";
+          btn.setAttribute("aria-pressed", String(model.status === opt.key));
+          btn.addEventListener("click", () => {
+            model.status = opt.key;
+            model.page = 1;
+            if (isCurrent) {
+              renderOverview();
+              renderFilterPills("current");
+              loadCurrentTasks();
+            } else {
+              renderFilterPills("archive");
+              loadArchiveTasks();
+            }
+          });
+          container.appendChild(btn);
+        }
+
+        const defaultStatus = isCurrent ? "incomplete" : "all";
+        const resetBtn = document.getElementById(isCurrent ? "currentResetFilters" : "archiveResetFilters");
+        const hasFilters = model.status !== defaultStatus || model.q.trim() !== "" || model.sort !== "priority";
+        resetBtn.classList.toggle("hidden", !hasFilters);
+
+        const clearBtn = document.getElementById(isCurrent ? "currentSearchClear" : "archiveSearchClear");
+        clearBtn.classList.toggle("hidden", !model.q);
+      }
+
+      function renderTaskRows(scope) {
+        const isCurrent = scope === "current";
+        const model = isCurrent ? state.current : state.archive;
+        const body = document.getElementById(isCurrent ? "currentListBody" : "archiveListBody");
+        const pager = document.getElementById(isCurrent ? "currentPager" : "archivePager");
+        const meta = document.getElementById(isCurrent ? "currentResultMeta" : "archiveResultMeta");
+
+        if ((isCurrent && model.loading) || (!isCurrent && model.loadingTasks)) {
+          pager.classList.add("hidden");
+          meta.textContent = "正在加载任务列表…";
+          renderSkeleton(body, 6);
+          return;
+        }
+
+        const errMsg = isCurrent ? model.error : model.tasksError;
+        if (errMsg) {
+          pager.classList.add("hidden");
+          meta.textContent = "";
+          renderStateBox(body, "无法读取任务列表", errMsg, "重试", () => {
+            if (isCurrent) refreshAll();
+            else loadArchiveTasks();
+          });
+          return;
+        }
+
+        if (isCurrent && state.overview) {
+          const wsState = state.overview.workspace_state;
+          if (wsState === "missing" || wsState === "archives_only") {
+            pager.classList.add("hidden");
+            meta.textContent = "";
+            renderStateBox(
+              body,
+              wsState === "archives_only" ? "当前没有活跃工作区" : "项目尚未初始化 Workspace Memory",
+              wsState === "archives_only"
+                ? "你可以切换到「归档快照」页签只读查看历史分离快照，看板不会自动初始化或恢复归档。"
+                : "请在终端或会话中按项目说明初始化后刷新此页面，看板不会自动创建工作区目录。",
+              wsState === "archives_only" ? "打开归档快照" : null,
+              wsState === "archives_only" ? () => setTab("archives") : null,
+            );
+            return;
+          }
+          if (wsState === "damaged") {
+            pager.classList.add("hidden");
+            meta.textContent = "";
+            renderStateBox(body, "工作区记录存在异常", state.overview.notice || "请先使用诊断命令核查工作区完整性。", "重新检查", refreshAll);
+            return;
+          }
+        }
+
+        const data = model.data;
+        if (!data) {
+          pager.classList.add("hidden");
+          clearNode(body);
+          return;
+        }
+
+        const items = data.items || [];
+        meta.textContent = `匹配 ${data.total_filtered} 条任务`;
+
+        if (!items.length) {
+          pager.classList.add("hidden");
+          const totalFormal = isCurrent ? (state.overview?.summary.total || 0) : (data.archive?.summary.total || 0);
+          if (totalFormal === 0) {
+            renderStateBox(
+              body,
+              isCurrent ? "当前还没有正式任务" : "该归档快照中没有正式任务",
+              isCurrent ? "在关联会话中完成记录后，任务会自动出现在这里。" : "这份历史快照记录了 0 条正式任务。",
+            );
+            return;
+          }
+          if (model.q.trim()) {
+            renderStateBox(
+              body,
+              "没有找到匹配的任务",
+              `当前关键词「${model.q.trim()}」在所选状态下无结果。`,
+              "清除筛选",
+              () => resetFilters(scope),
+            );
+            return;
+          }
+          if (model.status === "incomplete") {
+            renderStateBox(
+              body,
+              "当前没有未完成任务",
+              "所有正式任务均已标记为完成，可切换到「已完成」或「全部状态」查看历史记录。",
+              "查看已完成",
+              () => {
+                model.status = "done";
+                model.page = 1;
+                if (isCurrent) {
+                  renderOverview();
+                  renderFilterPills("current");
+                  loadCurrentTasks();
+                } else {
+                  renderFilterPills("archive");
+                  loadArchiveTasks();
+                }
+              },
+            );
+            return;
+          }
+          renderStateBox(
+            body,
+            `「${STATUS_LABELS[model.status] || "当前筛选"}」下暂无任务`,
+            "可切换其他状态或查看全部任务。",
+            "查看全部状态",
+            () => {
+              model.status = "all";
+              model.page = 1;
+              if (isCurrent) {
+                renderOverview();
+                renderFilterPills("current");
+                loadCurrentTasks();
+              } else {
+                renderFilterPills("archive");
+                loadArchiveTasks();
+              }
+            },
+          );
+          return;
+        }
+
+        clearNode(body);
+        const selectedId = isCurrent ? state.current.selectedId : state.archive.selectedTaskId;
+        const canGroup = model.grouped && model.sort !== "title";
+        let currentGroup = null;
+        const groupCounts = {};
+        for (const item of items) {
+          groupCounts[item.status] = (groupCounts[item.status] || 0) + 1;
+        }
+
+        for (const item of items) {
+          if (canGroup && item.status !== currentGroup) {
+            currentGroup = item.status;
+            const gh = el("div", "group-header");
+            gh.appendChild(el("span", `status-dot dot-${item.status}`));
+            gh.appendChild(el("span", "", STATUS_LABELS[item.status] || item.status));
+            gh.appendChild(el("span", "group-count", `本页 ${groupCounts[item.status]} 项`));
+            body.appendChild(gh);
+          }
+
+          const row = el("div", `task-row${selectedId === item.id ? " selected" : ""}`);
+          row.setAttribute("role", "listitem");
+          row.tabIndex = 0;
+          row.setAttribute("aria-label", `${STATUS_LABELS[item.status]}，${item.title}`);
+
+          const onOpen = () => {
+            if (isCurrent) openCurrentDetail(item.id);
+            else openArchiveDetail(item.id);
+          };
+          row.addEventListener("click", onOpen);
+          row.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              onOpen();
+            }
+          });
+
+          const statusCol = el("div");
+          statusCol.appendChild(createStatusPill(item.status));
+
+          const titleCol = el("div");
+          titleCol.appendChild(el("div", "cell-title-main", item.title));
+          if (item.aliases && item.aliases.length) {
+            titleCol.appendChild(el("div", "cell-aliases", `别名：${item.aliases.join(" / ")}`));
+          }
+
+          const summaryCol = el("div");
+          if (item.summary) {
+            summaryCol.appendChild(el("div", "cell-clamp", item.summary));
+          } else {
+            summaryCol.appendChild(el("div", "cell-empty", "暂无进展描述"));
+          }
+
+          const nextCol = el("div");
+          if (item.next) {
+            nextCol.appendChild(el("div", "cell-clamp", item.next));
+          } else {
+            nextCol.appendChild(el("div", "cell-empty", "未填写下一步"));
+          }
+
+          row.appendChild(statusCol);
+          row.appendChild(titleCol);
+          row.appendChild(summaryCol);
+          row.appendChild(nextCol);
+          body.appendChild(row);
+        }
+
+        pager.classList.remove("hidden");
+        document.getElementById(isCurrent ? "currentPagerInfo" : "archivePagerInfo").textContent =
+          `第 ${data.page} / ${data.total_pages} 页 · 共 ${data.total_filtered} 条`;
+        document.getElementById(isCurrent ? "currentPrevPage" : "archivePrevPage").disabled = data.page <= 1;
+        document.getElementById(isCurrent ? "currentNextPage" : "archiveNextPage").disabled = data.page >= data.total_pages;
+      }
+
+      function renderDetailReadSections(container, detail) {
+        if (detail.goal) {
+          const sec = el("div", "detail-section");
+          sec.appendChild(el("div", "section-label", "目标"));
+          sec.appendChild(el("div", "detail-text-box", detail.goal));
+          container.appendChild(sec);
+        }
+
+        if (detail.acceptance) {
+          const sec = el("div", "detail-section");
+          sec.appendChild(el("div", "section-label", "验收标准"));
+          sec.appendChild(el("div", "detail-text-box", detail.acceptance));
+          container.appendChild(sec);
+        }
+
+        if (detail.aliases && detail.aliases.length) {
+          const sec = el("div", "detail-section");
+          sec.appendChild(el("div", "section-label", "别名"));
+          const chips = el("div", "chip-list");
+          for (const alias of detail.aliases) {
+            chips.appendChild(el("span", "meta-tag", alias));
+          }
+          sec.appendChild(chips);
+          container.appendChild(sec);
+        }
+
+        const recentSec = el("div", "detail-section");
+        recentSec.appendChild(el("div", "section-label", "现在进展"));
+        if (detail.recent && detail.recent.length) {
+          const list = el("div", "recent-list");
+          for (const entry of [...detail.recent].reverse()) {
+            const item = el("div", "recent-item");
+            item.appendChild(el("div", "recent-client", `来源：${CLIENT_LABELS[entry.client] || entry.client}`));
+            item.appendChild(el("div", "", entry.summary));
+            list.appendChild(item);
+          }
+          recentSec.appendChild(list);
+        } else {
+          recentSec.appendChild(el("div", "cell-empty", "暂无进展记录"));
+        }
+        container.appendChild(recentSec);
+
+        const sourceSec = el("div", "detail-section");
+        sourceSec.appendChild(el("div", "section-label", "核验来源与证据"));
+        if (!detail.editable) {
+          if (detail.verification) {
+            sourceSec.appendChild(el("div", "detail-text-box", detail.verification));
+          } else {
+            sourceSec.appendChild(el("div", "cell-empty", "未填写核验依据"));
+          }
+        }
+        if (detail.evidence && detail.evidence.length) {
+          const chips = el("div", "chip-list");
+          for (const path of detail.evidence) {
+            chips.appendChild(el("span", "mono-chip", path));
+          }
+          sourceSec.appendChild(chips);
+        } else if (detail.editable) {
+          sourceSec.appendChild(el("div", "cell-empty", "当前未关联证据文件路径"));
+        }
+        const extraPaths = (detail.paths || []).filter((item) =>
+          item.kind !== "local" || !detail.evidence?.includes(item.label));
+        if (extraPaths.length) {
+          const pathList = el("div", "path-list");
+          for (const item of extraPaths) {
+            const row = el("div", "path-row");
+            row.appendChild(el("div", "path-label", item.label));
+            if (item.purpose) row.appendChild(el("div", "path-purpose", item.purpose));
+            pathList.appendChild(row);
+          }
+          sourceSec.appendChild(pathList);
+        }
+        container.appendChild(sourceSec);
+
+        if (!detail.editable) {
+          const nextSec = el("div", "detail-section");
+          nextSec.appendChild(el("div", "section-label", "下一步"));
+          if (detail.next) {
+            nextSec.appendChild(el("div", "detail-text-box", detail.next));
+          } else {
+            nextSec.appendChild(el("div", "cell-empty", "未填写下一步"));
+          }
+          container.appendChild(nextSec);
+        }
+      }
+
+      function makeDraft(detail) {
+        return { status: detail.status, next: detail.next || "", verification: detail.verification || "", summary: "" };
+      }
+
+      function draftChanges(detail, draft) {
+        const changes = {};
+        for (const field of EDIT_FIELDS) {
+          if (draft[field] !== (detail[field] || "")) changes[field] = draft[field];
+        }
+        if (draft.summary.trim()) changes.summary = draft.summary.trim();
+        return changes;
+      }
+
+      function syncDirtyFlag() {
+        const cur = state.current;
+        cur.dirty = !!(cur.detail && cur.draft && Object.keys(draftChanges(cur.detail, cur.draft)).length);
+      }
+
+      function renderCurrentDetail() {
+        const cur = state.current;
+        const split = document.getElementById("currentSplit");
+        const pane = document.getElementById("currentDetailPane");
+        const backdrop = document.getElementById("currentBackdrop");
+
+        if (!cur.selectedId) {
+          split.classList.remove("has-detail");
+          pane.classList.add("hidden");
+          backdrop.classList.remove("open");
+          clearNode(pane);
+          return;
+        }
+
+        split.classList.add("has-detail");
+        pane.classList.remove("hidden");
+        backdrop.classList.add("open");
+        clearNode(pane);
+
+        if (cur.detailLoading && !cur.detail) {
+          const head = el("div", "detail-header");
+          head.appendChild(el("span", "section-label", "正在加载任务详情…"));
+          const closeBtn = el("button", "btn btn-ghost", "关闭");
+          closeBtn.type = "button";
+          closeBtn.addEventListener("click", closeCurrentDetail);
+          head.appendChild(closeBtn);
+          pane.appendChild(head);
+          renderSkeleton(pane.appendChild(el("div")), 5);
+          return;
+        }
+
+        if (cur.detailError && !cur.detail) {
+          const head = el("div", "detail-header");
+          head.appendChild(el("span", "section-label", "任务详情"));
+          const closeBtn = el("button", "btn btn-ghost", "关闭");
+          closeBtn.type = "button";
+          closeBtn.addEventListener("click", closeCurrentDetail);
+          head.appendChild(closeBtn);
+          pane.appendChild(head);
+          renderStateBox(pane.appendChild(el("div")), "读取详情失败", cur.detailError, "重试", () => openCurrentDetail(cur.selectedId));
+          return;
+        }
+
+        const detail = cur.detail;
+        if (!detail) return;
+
+        const header = el("div", "detail-header");
+        const headLeft = el("div");
+        const metaRow = el("div", "detail-meta-row");
+        metaRow.appendChild(createStatusPill(detail.status));
+        if (!detail.editable) {
+          metaRow.appendChild(el("span", "meta-tag readonly", "只读"));
+        }
+        if (detail.updated_at) {
+          metaRow.appendChild(el("span", "detail-time", `更新于 ${formatTime(detail.updated_at)}`));
+        }
+        headLeft.appendChild(metaRow);
+        headLeft.appendChild(el("h2", "detail-title", detail.title));
+
+        const closeBtn = el("button", "btn btn-ghost", "关闭");
+        closeBtn.type = "button";
+        closeBtn.disabled = cur.saving;
+        closeBtn.addEventListener("click", closeCurrentDetail);
+        header.appendChild(headLeft);
+        header.appendChild(closeBtn);
+        pane.appendChild(header);
+
+        const body = el("div", "detail-body");
+        renderDetailReadSections(body, detail);
+
+        if (detail.editable && cur.draft) {
+          body.appendChild(el("hr", "edit-divider"));
+
+          const form = el("form");
+          form.noValidate = true;
+          form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            saveCurrentTask();
+          });
+
+          // Status picker
+          const statusSec = el("div", "detail-section");
+          const statusLabel = el("div", "section-label");
+          statusLabel.appendChild(el("span", "", "修改状态"));
+          if (detail.status === "done") {
+            statusLabel.appendChild(el("span", "field-hint", "可切换状态以重新打开"));
+          }
+          statusSec.appendChild(statusLabel);
+
+          const radioGrid = el("div", "status-radio-grid");
+          radioGrid.setAttribute("role", "radiogroup");
+          radioGrid.setAttribute("aria-label", "任务状态");
+          for (const st of EDIT_STATUS_ORDER) {
+            const btn = el("button", "status-choice", STATUS_LABELS[st]);
+            btn.type = "button";
+            btn.disabled = cur.saving;
+            btn.setAttribute("role", "radio");
+            btn.setAttribute("aria-checked", String(cur.draft.status === st));
+            btn.addEventListener("click", () => {
+              cur.draft.status = st;
+              cur.feedback = null;
+              syncDirtyFlag();
+              renderCurrentDetail();
+              pane.querySelector('[role="radio"][aria-checked="true"]')?.focus();
+            });
+            radioGrid.appendChild(btn);
+          }
+          statusSec.appendChild(radioGrid);
+          form.appendChild(statusSec);
+
+          // Next step
+          const nextSec = el("div", "detail-section");
+          const nextLabel = el("label", "section-label");
+          nextLabel.htmlFor = "editNext";
+          nextLabel.appendChild(el("span", "", "下一步"));
+          const nextBytes = el("span", "field-hint", `${utf8Bytes(cur.draft.next)} / 550 字节`);
+          nextLabel.appendChild(nextBytes);
+          nextSec.appendChild(nextLabel);
+
+          const nextArea = el("textarea", "field-textarea");
+          nextArea.id = "editNext";
+          nextArea.rows = 3;
+          nextArea.disabled = cur.saving;
+          nextArea.placeholder = "填写下一步行动计划…";
+          nextArea.value = cur.draft.next;
+          nextArea.addEventListener("input", () => {
+            cur.draft.next = nextArea.value;
+            nextBytes.textContent = `${utf8Bytes(cur.draft.next)} / 550 字节`;
+            syncDirtyFlag();
+            updateFormButtons();
+          });
+          nextSec.appendChild(nextArea);
+          form.appendChild(nextSec);
+
+          // Verification
+          const verSec = el("div", "detail-section");
+          const verLabel = el("label", "section-label");
+          verLabel.htmlFor = "editVerification";
+          const verLeft = el("span", "", "核验依据");
+          verLabel.appendChild(verLeft);
+          const needVer = cur.draft.status === "done" && detail.status !== "done";
+          const verHintRight = el(
+            "span",
+            needVer ? "required-tag" : "field-hint",
+            needVer ? "标记已完成时必填" : `${utf8Bytes(cur.draft.verification)} / 450 字节`,
+          );
+          verLabel.appendChild(verHintRight);
+          verSec.appendChild(verLabel);
+
+          const verArea = el("textarea", "field-textarea");
+          verArea.id = "editVerification";
+          verArea.rows = 3;
+          verArea.disabled = cur.saving;
+          verArea.placeholder = needVer ? "请填写核验依据或验证结果，才可标记为已完成…" : "记录验证结果、核对结论或来源说明…";
+          verArea.value = cur.draft.verification;
+          if (cur.feedback?.code === "verification_required") {
+            verArea.classList.add("invalid");
+          }
+          verArea.addEventListener("input", () => {
+            cur.draft.verification = verArea.value;
+            if (!needVer) verHintRight.textContent = `${utf8Bytes(cur.draft.verification)} / 450 字节`;
+            verArea.classList.remove("invalid");
+            syncDirtyFlag();
+            updateFormButtons();
+          });
+          verSec.appendChild(verArea);
+          form.appendChild(verSec);
+
+          // Optional progress note
+          const sumSec = el("div", "detail-section");
+          const sumLabel = el("label", "section-label");
+          sumLabel.htmlFor = "editSummary";
+          sumLabel.appendChild(el("span", "", "进展补充（可选）"));
+          sumLabel.appendChild(el("span", "field-hint", "留空将保留原有进展"));
+          sumSec.appendChild(sumLabel);
+
+          const sumInput = el("input", "field-input");
+          sumInput.id = "editSummary";
+          sumInput.type = "text";
+          sumInput.disabled = cur.saving;
+          sumInput.placeholder = "如需更新「现在进展」，在此填写简短说明…";
+          sumInput.value = cur.draft.summary || "";
+          sumInput.addEventListener("input", () => {
+            cur.draft.summary = sumInput.value;
+            syncDirtyFlag();
+            updateFormButtons();
+          });
+          sumSec.appendChild(sumInput);
+          form.appendChild(sumSec);
+
+          // Feedback & conflict UI
+          if (cur.feedback) {
+            const box = el("div", `feedback-box ${cur.feedback.type}`);
+            box.setAttribute("role", cur.feedback.type === "ok" ? "status" : "alert");
+            box.appendChild(el("div", "", cur.feedback.message));
+
+            if (cur.feedback.type === "conflict") {
+              if (cur.conflictLatest) {
+                const cmp = el("div", "server-compare");
+                cmp.appendChild(el("strong", "", "服务端最新记录（你的草稿已保留在上方输入框中）："));
+                cmp.appendChild(el("div", "", `最新状态：${STATUS_LABELS[cur.conflictLatest.status] || cur.conflictLatest.status}`));
+                cmp.appendChild(el("div", "", `最新下一步：${cur.conflictLatest.next || "（未填写）"}`));
+                cmp.appendChild(el("div", "", `最新核验依据：${cur.conflictLatest.verification || "（未填写）"}`));
+                cmp.appendChild(el("div", "", `最新进展：${cur.conflictLatest.summary || "（无）"}`));
+                box.appendChild(cmp);
+              }
+
+              const conflictActions = el("div", "form-actions");
+              const reloadKeepBtn = el("button", "btn", cur.conflictLatest ? "重新拉取最新状态" : "刷新最新状态（保留草稿）");
+              reloadKeepBtn.type = "button";
+              reloadKeepBtn.addEventListener("click", () => refreshDetailPreservingDraft());
+              conflictActions.appendChild(reloadKeepBtn);
+
+              const discardBtn = el("button", "btn btn-ghost", "放弃草稿并载入最新");
+              discardBtn.type = "button";
+              discardBtn.addEventListener("click", () => {
+                if (canLeaveCurrentDetail()) openCurrentDetail(cur.selectedId, { forceResetDraft: true });
+              });
+              conflictActions.appendChild(discardBtn);
+              box.appendChild(conflictActions);
+            }
+            form.appendChild(box);
+          }
+
+          const actions = el("div", "form-actions");
+          const resetDraftBtn = el("button", "btn btn-ghost", "还原草稿");
+          resetDraftBtn.type = "button";
+          resetDraftBtn.id = "resetDraftBtn";
+          resetDraftBtn.disabled = !cur.dirty || cur.saving;
+          resetDraftBtn.addEventListener("click", () => {
+            cur.draft = makeDraft(detail);
+            cur.feedback = null;
+            cur.conflictLatest = null;
+            syncDirtyFlag();
+            renderCurrentDetail();
+          });
+
+          const saveBtn = el("button", "btn btn-primary", cur.saving ? "正在保存…" : "保存修改");
+          saveBtn.type = "submit";
+          saveBtn.id = "saveTaskBtn";
+          saveBtn.disabled = cur.saving || cur.detailLoading || !cur.dirty;
+
+          actions.appendChild(resetDraftBtn);
+          actions.appendChild(saveBtn);
+          form.appendChild(actions);
+
+          body.appendChild(form);
+        } else if (!detail.editable) {
+          const note = el("div", "feedback-box");
+          note.textContent = state.overview?.read_only
+            ? "当前看板以只读模式运行，无法编辑任务。"
+            : "当前工作区处于只读状态，无法保存修改。";
+          body.appendChild(note);
+        }
+
+        pane.appendChild(body);
+      }
+
+      function updateFormButtons() {
+        const cur = state.current;
+        const resetBtn = document.getElementById("resetDraftBtn");
+        const saveBtn = document.getElementById("saveTaskBtn");
+        if (resetBtn) resetBtn.disabled = !cur.dirty || cur.saving;
+        if (saveBtn) saveBtn.disabled = cur.saving || cur.detailLoading || !cur.dirty;
+      }
+
+      function canLeaveCurrentDetail() {
+        const cur = state.current;
+        return !cur.saving && (!cur.dirty || window.confirm("放弃尚未保存的修改？"));
+      }
+
+      function closeCurrentDetail() {
+        if (!canLeaveCurrentDetail()) return;
+        state.current.detailRequest += 1;
+        state.current.selectedId = null;
+        state.current.detail = null;
+        state.current.draft = null;
+        state.current.dirty = false;
+        state.current.feedback = null;
+        state.current.conflictLatest = null;
+        renderCurrentDetail();
+        renderTaskRows("current");
+      }
+
+      async function openCurrentDetail(taskId, { forceResetDraft = false } = {}) {
+        const cur = state.current;
+        const switching = cur.selectedId !== taskId;
+        if (cur.saving || (switching && !canLeaveCurrentDetail())) return;
+        if (!switching && cur.detail && !forceResetDraft) return;
+        const request = ++cur.detailRequest;
+        cur.selectedId = taskId;
+        cur.detailLoading = true;
+        cur.detailError = null;
+        if (switching || forceResetDraft) {
+          cur.detail = null;
+          cur.draft = null;
+          cur.dirty = false;
+          cur.feedback = null;
+          cur.conflictLatest = null;
+        }
+        renderTaskRows("current");
+        renderCurrentDetail();
+
+        try {
+          const detail = await apiGet(`/api/tasks/${encodeURIComponent(taskId)}`);
+          if (request !== cur.detailRequest) return;
+          cur.detail = detail;
+          if (switching || forceResetDraft || !cur.draft) {
+            cur.draft = makeDraft(detail);
+          }
+          syncDirtyFlag();
+          cur.detailLoading = false;
+          renderCurrentDetail();
+        } catch (err) {
+          if (request !== cur.detailRequest) return;
+          cur.detailLoading = false;
+          cur.detailError = err.message || "无法读取任务详情";
+          renderCurrentDetail();
+        }
+      }
+
+      async function refreshDetailPreservingDraft() {
+        const cur = state.current;
+        if (!cur.selectedId || !cur.detail || !cur.draft || cur.saving || cur.detailLoading) return;
+        const request = ++cur.detailRequest;
+        const base = cur.detail;
+        cur.detailLoading = true;
+        updateFormButtons();
+        try {
+          const latest = await apiGet(`/api/tasks/${encodeURIComponent(cur.selectedId)}`);
+          if (request !== cur.detailRequest) return;
+          const draft = cur.draft || makeDraft(base);
+          cur.detail = latest;
+          cur.draft = { ...makeDraft(latest), ...draftChanges(base, draft) };
+          cur.detailLoading = false;
+          syncDirtyFlag();
+          if (latest.revision === base.revision && !cur.conflictLatest) {
+            renderCurrentDetail();
+            return;
+          }
+          cur.conflictLatest = latest;
+          cur.feedback = {
+            type: "conflict",
+            code: "conflict_refreshed",
+            message: "已拉取服务端最新状态并保留你的草稿。核对差异后，点击「保存修改」即可基于最新版本提交。",
+          };
+          renderCurrentDetail();
+          loadOverviewAndCurrentList(false);
+        } catch (err) {
+          if (request !== cur.detailRequest) return;
+          cur.detailLoading = false;
+          cur.feedback = { type: "error", code: err.code, message: err.message || "拉取最新状态失败" };
+          renderCurrentDetail();
+        }
+      }
+
+      async function saveCurrentTask() {
+        const cur = state.current;
+        if (!cur.detail || !cur.draft || !cur.dirty || cur.saving || cur.detailLoading) return;
+
+        if (cur.draft.status === "done" && cur.detail.status !== "done" && !cur.draft.verification.trim()) {
+          cur.feedback = {
+            type: "error",
+            code: "verification_required",
+            message: "标记为已完成前，请先填写核验依据。",
+          };
+          renderCurrentDetail();
+          document.getElementById("editVerification")?.focus();
+          return;
+        }
+        if (utf8Bytes(cur.draft.next) > 550) {
+          cur.feedback = { type: "error", code: "invalid_next", message: "「下一步」内容超过 550 字节限制，请精简后再保存。" };
+          renderCurrentDetail();
+          return;
+        }
+        if (utf8Bytes(cur.draft.verification) > 450) {
+          cur.feedback = { type: "error", code: "invalid_verification", message: "「核验依据」内容超过 450 字节限制，请精简后再保存。" };
+          renderCurrentDetail();
+          return;
+        }
+
+        cur.saving = true;
+        cur.feedback = null;
+        renderCurrentDetail();
+
+        const payload = {
+          revision: cur.detail.revision,
+          ...draftChanges(cur.detail, cur.draft),
+        };
+
+        try {
+          const result = await apiPatch(`/api/tasks/${encodeURIComponent(cur.detail.id)}`, payload);
+          cur.saving = false;
+          cur.detail = result.task;
+          cur.draft = makeDraft(result.task);
+          cur.conflictLatest = null;
+          cur.dirty = false;
+          cur.feedback = { type: "ok", code: "saved", message: "已保存修改，详情、列表与总览统计已同步更新。" };
+          state.overview = result.overview;
+          renderOverview();
+          renderCurrentDetail();
+          await loadCurrentTasks();
+        } catch (err) {
+          cur.saving = false;
+          if (err.status === 409 && err.code === "conflict") {
+            cur.conflictLatest = null;
+            cur.feedback = {
+              type: "conflict",
+              code: "conflict",
+              message: err.message || "该任务已被其他客户端更新，你的草稿已保留，请先刷新最新状态。",
+            };
+          } else {
+            cur.feedback = {
+              type: "error",
+              code: err.code || "save_failed",
+              message: err.message || "保存失败，请检查内容后重试。",
+            };
+          }
+          renderCurrentDetail();
+        }
+      }
+
+      async function loadCurrentTasks() {
+        const cur = state.current;
+        const request = ++cur.listRequest;
+        if (state.overview && ["missing", "archives_only", "damaged"].includes(state.overview.workspace_state)) {
+          cur.data = null;
+          cur.loading = false;
+          cur.error = null;
+          renderTaskRows("current");
+          return;
+        }
+        cur.loading = true;
+        cur.error = null;
+        renderTaskRows("current");
+
+        const qs = new URLSearchParams({
+          status: cur.status,
+          q: cur.q,
+          sort: cur.sort,
+          page: String(cur.page),
+          page_size: String(cur.pageSize),
+        });
+        try {
+          const data = await apiGet(`/api/tasks?${qs.toString()}`);
+          if (request !== cur.listRequest) return;
+          cur.data = data;
+          cur.page = data.page;
+          cur.loading = false;
+          renderTaskRows("current");
+        } catch (err) {
+          if (request !== cur.listRequest) return;
+          cur.loading = false;
+          cur.error = err.message || "无法获取任务列表";
+          renderTaskRows("current");
+        }
+      }
+
+      async function loadOverviewAndCurrentList(allowAutoArchiveTab = true) {
+        try {
+          state.overview = await apiGet("/api/overview");
+          renderOverview();
+          if (allowAutoArchiveTab && !state.initializedTab) {
+            state.initializedTab = true;
+            if (state.overview.workspace_state === "archives_only") {
+              setTab("archives");
+              return;
+            }
+          }
+          await loadCurrentTasks();
+        } catch (err) {
+          state.current.loading = false;
+          state.current.error = err.message || "无法连接本地看板服务";
+          renderTaskRows("current");
+        }
+      }
+
+      /* Archives logic */
+      function renderArchivePicker() {
+        const ar = state.archive;
+        const body = document.getElementById("archivePickerBody");
+        const meta = document.getElementById("archivePickerMeta");
+        const contentArea = document.getElementById("archiveContentArea");
+
+        if (ar.loadingList) {
+          meta.textContent = "正在读取归档目录…";
+          renderSkeleton(body, 2);
+          contentArea.classList.add("hidden");
+          return;
+        }
+
+        if (ar.listError) {
+          meta.textContent = "";
+          contentArea.classList.add("hidden");
+          renderStateBox(body, "无法读取归档快照", ar.listError, "重试", loadArchives);
+          return;
+        }
+
+        const catalog = ar.catalog;
+        if (!catalog) return;
+
+        const valid = catalog.valid || [];
+        const invalid = catalog.invalid || [];
+        meta.textContent = `有效快照 ${valid.length} 份${invalid.length ? ` · 异常条目 ${invalid.length} 份` : ""}`;
+
+        if (!valid.length && !invalid.length) {
+          contentArea.classList.add("hidden");
+          renderStateBox(
+            body,
+            "暂无历史归档快照",
+            "仅在通过停用并归档命令分离保存历史记录后，才会在此出现只读快照。",
+          );
+          return;
+        }
+
+        clearNode(body);
+        const grid = el("div", "archive-grid");
+
+        for (const snap of valid) {
+          const card = el("button", "archive-card");
+          card.type = "button";
+          card.setAttribute("aria-pressed", String(ar.selectedArchive === snap.name));
+          card.addEventListener("click", () => selectArchive(snap.name));
+
+          const timeLabel = formatTime(snap.archived_at) || "历史快照";
+          card.appendChild(el("div", "archive-card-name", timeLabel));
+          const sum = snap.summary;
+          card.appendChild(
+            el("div", "archive-card-stats", `只读快照 · 共 ${sum.total} 项（完成 ${sum.done} / ${sum.total}，${sum.completion_rate}%）`),
+          );
+          grid.appendChild(card);
+        }
+
+        for (const bad of invalid) {
+          const card = el("div", "archive-card invalid");
+          card.appendChild(el("div", "archive-card-time", "无法打开的异常归档"));
+          card.appendChild(el("div", "archive-card-name", bad.name));
+          card.appendChild(el("div", "archive-card-stats", bad.reason));
+          grid.appendChild(card);
+        }
+
+        body.appendChild(grid);
+        contentArea.classList.toggle("hidden", !ar.selectedArchive);
+      }
+
+      async function loadArchives() {
+        const ar = state.archive;
+        ar.loadingList = true;
+        ar.listError = null;
+        renderArchivePicker();
+        try {
+          const catalog = await apiGet("/api/archives");
+          ar.catalog = catalog;
+          ar.loadingList = false;
+          if (state.overview) {
+            state.overview.archive_summary.valid_count = (catalog.valid || []).length;
+            state.overview.archive_summary.invalid_count = (catalog.invalid || []).length;
+            document.getElementById("tabArchiveCount").textContent = String((catalog.valid || []).length);
+          }
+          const valid = catalog.valid || [];
+          if (valid.length) {
+            if (!ar.selectedArchive || !valid.some((s) => s.name === ar.selectedArchive)) {
+              ar.selectedArchive = valid[0].name;
+              ar.selectedTaskId = null;
+              ar.detail = null;
+            }
+            renderArchivePicker();
+            renderFilterPills("archive");
+            await loadArchiveTasks();
+          } else {
+            ar.selectedArchive = null;
+            ar.data = null;
+            ar.selectedTaskId = null;
+            ar.detail = null;
+            renderArchivePicker();
+            renderArchiveDetail();
+          }
+        } catch (err) {
+          ar.loadingList = false;
+          ar.listError = err.message || "无法读取归档快照列表";
+          renderArchivePicker();
+        }
+      }
+
+      function selectArchive(name) {
+        const ar = state.archive;
+        ar.selectedArchive = name;
+        ar.detailRequest += 1;
+        ar.page = 1;
+        ar.selectedTaskId = null;
+        ar.detail = null;
+        ar.detailError = null;
+        renderArchivePicker();
+        renderArchiveDetail();
+        renderFilterPills("archive");
+        loadArchiveTasks();
+      }
+
+      async function loadArchiveTasks() {
+        const ar = state.archive;
+        if (!ar.selectedArchive) return;
+        const request = ++ar.listRequest;
+        ar.loadingTasks = true;
+        ar.tasksError = null;
+        renderTaskRows("archive");
+
+        const qs = new URLSearchParams({
+          status: ar.status,
+          q: ar.q,
+          sort: ar.sort,
+          page: String(ar.page),
+          page_size: String(ar.pageSize),
+        });
+        try {
+          const data = await apiGet(`/api/archives/${encodeURIComponent(ar.selectedArchive)}/tasks?${qs.toString()}`);
+          if (request !== ar.listRequest) return;
+          ar.data = data;
+          ar.page = data.page;
+          ar.loadingTasks = false;
+          renderTaskRows("archive");
+        } catch (err) {
+          if (request !== ar.listRequest) return;
+          ar.loadingTasks = false;
+          ar.tasksError = err.message || "无法读取该归档快照的任务";
+          renderTaskRows("archive");
+        }
+      }
+
+      function closeArchiveDetail() {
+        state.archive.detailRequest += 1;
+        state.archive.selectedTaskId = null;
+        state.archive.detail = null;
+        state.archive.detailError = null;
+        renderArchiveDetail();
+        renderTaskRows("archive");
+      }
+
+      function renderArchiveDetail() {
+        const ar = state.archive;
+        const split = document.getElementById("archiveSplit");
+        const pane = document.getElementById("archiveDetailPane");
+        const backdrop = document.getElementById("archiveBackdrop");
+
+        if (!ar.selectedTaskId) {
+          split.classList.remove("has-detail");
+          pane.classList.add("hidden");
+          backdrop.classList.remove("open");
+          clearNode(pane);
+          return;
+        }
+
+        split.classList.add("has-detail");
+        pane.classList.remove("hidden");
+        backdrop.classList.add("open");
+        clearNode(pane);
+
+        if (ar.detailLoading) {
+          const head = el("div", "detail-header");
+          head.appendChild(el("span", "section-label", "正在加载归档任务详情…"));
+          const closeBtn = el("button", "btn btn-ghost", "关闭");
+          closeBtn.type = "button";
+          closeBtn.addEventListener("click", closeArchiveDetail);
+          head.appendChild(closeBtn);
+          pane.appendChild(head);
+          renderSkeleton(pane.appendChild(el("div")), 5);
+          return;
+        }
+
+        if (ar.detailError) {
+          const head = el("div", "detail-header");
+          head.appendChild(el("span", "section-label", "归档任务详情"));
+          const closeBtn = el("button", "btn btn-ghost", "关闭");
+          closeBtn.type = "button";
+          closeBtn.addEventListener("click", closeArchiveDetail);
+          head.appendChild(closeBtn);
+          pane.appendChild(head);
+          renderStateBox(pane.appendChild(el("div")), "读取归档详情失败", ar.detailError, "重试", () => openArchiveDetail(ar.selectedTaskId));
+          return;
+        }
+
+        const detail = ar.detail;
+        if (!detail) return;
+
+        const header = el("div", "detail-header");
+        const headLeft = el("div");
+        const metaRow = el("div", "detail-meta-row");
+        metaRow.appendChild(createStatusPill(detail.status));
+        metaRow.appendChild(el("span", "meta-tag readonly", "只读归档快照"));
+        if (detail.updated_at) {
+          metaRow.appendChild(el("span", "detail-time", `记录于 ${formatTime(detail.updated_at)}`));
+        }
+        headLeft.appendChild(metaRow);
+        headLeft.appendChild(el("h2", "detail-title", detail.title));
+
+        const closeBtn = el("button", "btn btn-ghost", "关闭");
+        closeBtn.type = "button";
+        closeBtn.addEventListener("click", closeArchiveDetail);
+        header.appendChild(headLeft);
+        header.appendChild(closeBtn);
+        pane.appendChild(header);
+
+        const body = el("div", "detail-body");
+        renderDetailReadSections(body, detail);
+        pane.appendChild(body);
+      }
+
+      async function openArchiveDetail(taskId) {
+        const ar = state.archive;
+        if (!ar.selectedArchive) return;
+        const request = ++ar.detailRequest;
+        ar.selectedTaskId = taskId;
+        ar.detailLoading = true;
+        ar.detailError = null;
+        ar.detail = null;
+        renderTaskRows("archive");
+        renderArchiveDetail();
+
+        try {
+          const detail = await apiGet(
+            `/api/archives/${encodeURIComponent(ar.selectedArchive)}/tasks/${encodeURIComponent(taskId)}`,
+          );
+          if (request !== ar.detailRequest) return;
+          ar.detail = detail;
+          ar.detailLoading = false;
+          renderArchiveDetail();
+        } catch (err) {
+          if (request !== ar.detailRequest) return;
+          ar.detailLoading = false;
+          ar.detailError = err.message || "无法读取归档任务详情";
+          renderArchiveDetail();
+        }
+      }
+
+      function resetFilters(scope) {
+        const isCurrent = scope === "current";
+        const model = isCurrent ? state.current : state.archive;
+        model.status = isCurrent ? "incomplete" : "all";
+        model.q = "";
+        model.sort = "priority";
+        model.page = 1;
+        document.getElementById(isCurrent ? "currentSearch" : "archiveSearch").value = "";
+        document.getElementById(isCurrent ? "currentSort" : "archiveSort").value = "priority";
+        if (isCurrent) {
+          renderOverview();
+          renderFilterPills("current");
+          loadCurrentTasks();
+        } else {
+          renderFilterPills("archive");
+          loadArchiveTasks();
+        }
+      }
+
+      async function refreshAll() {
+        if (state.tab === "current" && state.current.saving) return;
+        const btn = document.getElementById("refreshBtn");
+        btn.disabled = true;
+        btn.textContent = "刷新中…";
+        try {
+          if (state.tab === "current") {
+            await loadOverviewAndCurrentList(false);
+            if (state.current.selectedId) {
+              if (state.current.dirty) {
+                await refreshDetailPreservingDraft();
+              } else {
+                await openCurrentDetail(state.current.selectedId, { forceResetDraft: true });
+              }
+            }
+          } else {
+            await loadArchives();
+            if (state.archive.selectedArchive && state.archive.selectedTaskId) {
+              await openArchiveDetail(state.archive.selectedTaskId);
+            }
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "刷新";
+        }
+      }
+
+      function bindControls() {
+        document.getElementById("tabCurrent").addEventListener("click", () => setTab("current"));
+        document.getElementById("tabArchives").addEventListener("click", () => setTab("archives"));
+        document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+
+        for (const scope of ["current", "archive"]) {
+          const isCurrent = scope === "current";
+          const model = isCurrent ? state.current : state.archive;
+          const searchInput = document.getElementById(isCurrent ? "currentSearch" : "archiveSearch");
+          const searchClear = document.getElementById(isCurrent ? "currentSearchClear" : "archiveSearchClear");
+          const sortSelect = document.getElementById(isCurrent ? "currentSort" : "archiveSort");
+          const groupToggle = document.getElementById(isCurrent ? "currentGroupToggle" : "archiveGroupToggle");
+          const resetBtn = document.getElementById(isCurrent ? "currentResetFilters" : "archiveResetFilters");
+          const pageSize = document.getElementById(isCurrent ? "currentPageSize" : "archivePageSize");
+          const prevBtn = document.getElementById(isCurrent ? "currentPrevPage" : "archivePrevPage");
+          const nextBtn = document.getElementById(isCurrent ? "currentNextPage" : "archiveNextPage");
+          const backdrop = document.getElementById(isCurrent ? "currentBackdrop" : "archiveBackdrop");
+
+          let timer = null;
+          searchInput.addEventListener("input", () => {
+            model.q = searchInput.value;
+            model.listRequest += 1;
+            model.page = 1;
+            renderFilterPills(scope);
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              if (isCurrent) loadCurrentTasks();
+              else loadArchiveTasks();
+            }, 200);
+          });
+
+          searchClear.addEventListener("click", () => {
+            searchInput.value = "";
+            model.q = "";
+            model.page = 1;
+            renderFilterPills(scope);
+            if (isCurrent) loadCurrentTasks();
+            else loadArchiveTasks();
+            searchInput.focus();
+          });
+
+          sortSelect.addEventListener("change", () => {
+            model.sort = sortSelect.value;
+            model.page = 1;
+            renderFilterPills(scope);
+            if (isCurrent) loadCurrentTasks();
+            else loadArchiveTasks();
+          });
+
+          groupToggle.addEventListener("click", () => {
+            model.grouped = !model.grouped;
+            groupToggle.setAttribute("aria-pressed", String(model.grouped));
+            renderTaskRows(scope);
+          });
+
+          resetBtn.addEventListener("click", () => resetFilters(scope));
+
+          pageSize.addEventListener("change", () => {
+            model.pageSize = Number(pageSize.value) || 50;
+            model.page = 1;
+            if (isCurrent) loadCurrentTasks();
+            else loadArchiveTasks();
+          });
+
+          prevBtn.addEventListener("click", () => {
+            if (model.page > 1) {
+              model.page -= 1;
+              if (isCurrent) loadCurrentTasks();
+              else loadArchiveTasks();
+            }
+          });
+
+          nextBtn.addEventListener("click", () => {
+            if (model.data && model.page < model.data.total_pages) {
+              model.page += 1;
+              if (isCurrent) loadCurrentTasks();
+              else loadArchiveTasks();
+            }
+          });
+
+          backdrop.addEventListener("click", () => {
+            if (isCurrent) closeCurrentDetail();
+            else closeArchiveDetail();
+          });
+        }
+
+        document.addEventListener("keydown", (event) => {
+          const tag = document.activeElement?.tagName;
+          const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+          if (event.key === "/" && !typing) {
+            event.preventDefault();
+            document.getElementById(state.tab === "current" ? "currentSearch" : "archiveSearch")?.focus();
+          } else if (event.key === "Escape") {
+            if (state.tab === "current" && state.current.selectedId) {
+              closeCurrentDetail();
+            } else if (state.tab === "archives" && state.archive.selectedTaskId) {
+              closeArchiveDetail();
+            }
+          }
+        });
+      }
+
+      bindControls();
+      renderFilterPills("current");
+      renderFilterPills("archive");
+      loadOverviewAndCurrentList(true);
+    })();
+  </script>
+</body>
+</html>

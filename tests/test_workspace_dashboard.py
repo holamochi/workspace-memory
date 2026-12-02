@@ -1,0 +1,685 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "scripts"
+ASSETS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "assets"
+sys.path.insert(0, str(SCRIPTS))
+
+from workspace_agent import Workspace, write_json
+import workspace_dashboard as dashboard
+
+INSTALLER = SCRIPTS / "install_workspace.py"
+CONTROL = SCRIPTS / "workspace_control.py"
+DASHBOARD_SCRIPT = SCRIPTS / "workspace_dashboard.py"
+DASHBOARD_HTML = ASSETS / "workspace_dashboard.html"
+
+
+def snapshot_tree(root: Path) -> dict[str, bytes | str]:
+    result = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            result[rel] = f"SYMLINK:{os.readlink(path)}"
+        elif path.is_dir():
+            result[rel] = "DIR"
+        else:
+            result[rel] = path.read_bytes()
+    return result
+
+
+class DashboardTestBase(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="workspace-dashboard-tests-")
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.root = self.tmp / "demo project"
+        self.root.mkdir()
+        self.docs = self.root / "docs"
+        self.docs.mkdir()
+        (self.docs / "proof.txt").write_text("verified output\n", encoding="utf-8")
+        self.secret = self.tmp / "outside-secret.txt"
+        self.secret.write_text("TOP-SECRET-OUTSIDE-CONTENT\n", encoding="utf-8")
+
+    def install_workspace(self) -> Workspace:
+        subprocess.run([sys.executable, str(INSTALLER), "init", str(self.root)], check=True, capture_output=True)
+        return Workspace(self.root)
+
+    def control(self, *args, check=True):
+        return subprocess.run(
+            [sys.executable, str(CONTROL), *args, "--workspace", str(self.root)],
+            text=True,
+            capture_output=True,
+            check=check,
+            env={**os.environ, "CODEX_HOME": str(self.tmp / "empty-codex-home")},
+        )
+
+    def create_task(self, store: Workspace, *, session: str, title: str, status: str = "in_progress",
+                    summary: str = "Initial progress.", next_step: str = "Next step.",
+                    aliases: list[str] | None = None, verification: str = "",
+                    evidence: list[str] | None = None, paths: list[dict] | None = None) -> str:
+        res = store.hook("codex", {
+            "cwd": str(self.docs),
+            "session_id": session,
+            "hook_event_name": "UserPromptSubmit",
+            "turn_id": f"turn-{session}",
+            "prompt": f"Create task {title}",
+        })
+        ctx = res["hookSpecificOutput"]["additionalContext"]
+        turn_id = re.search(r"workspace_agent\.py record ([0-9a-f]+)", ctx).group(1)
+        delta = {
+            "new_task": {
+                "title": title,
+                "goal": f"Goal for {title}",
+                "acceptance": f"Acceptance for {title}",
+                "aliases": aliases or [],
+            },
+            "status": status,
+            "summary": summary,
+            "next": next_step,
+            "verification": verification,
+            "evidence": evidence if evidence is not None else ["docs/proof.txt"],
+            "paths": paths or [],
+        }
+        outcome = store.record_update(turn_id, delta, self.root)
+        self.assertEqual(outcome, "applied")
+        rows = json.loads(store.file("task_abstract", "tasks.json").read_text(encoding="utf-8"))
+        return next(row["id"] for row in rows if row["title"] == title)
+
+    def start_server(self, *, read_only: bool = False):
+        server = dashboard.create_server(self.root, port=0, read_only=read_only)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+        self.addCleanup(stop)
+        return server
+
+    def request(self, server, method: str, path: str, *, body: bytes | None = None,
+                headers: dict[str, str] | None = None, use_default_host: bool = True):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        req_headers = dict(headers or {})
+        if not use_default_host:
+            conn.putrequest(method, path, skip_host=True)
+        else:
+            conn.putrequest(method, path)
+        for key, value in req_headers.items():
+            conn.putheader(key, value)
+        if body is not None and "Content-Length" not in req_headers:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = dict(resp.getheaders())
+        conn.close()
+        return resp.status, resp_headers, raw
+
+    def get_token(self, server) -> str:
+        status, headers, raw = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Content-Security-Policy", headers)
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        match = re.search(r'<meta name="workspace-token" content="([^"]+)">', raw.decode("utf-8"))
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def patch_task(self, server, task_id: str, payload: dict, *, token: str | None = None,
+                   origin: str | None = None, content_type: str = "application/json",
+                   extra_headers: dict[str, str] | None = None):
+        hdrs = {
+            "Origin": server.expected_origin if origin is None else origin,
+            "Content-Type": content_type,
+            "X-Workspace-Token": server.csrf_token if token is None else token,
+            **(extra_headers or {}),
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        status, resp_headers, raw = self.request(server, "PATCH", f"/api/tasks/{task_id}", body=body, headers=hdrs)
+        return status, resp_headers, json.loads(raw.decode("utf-8"))
+
+
+class WorkspaceDashboardTests(DashboardTestBase):
+    def test_pure_get_does_not_create_lock_or_modify_workspace(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="s1", title="Active build", status="in_progress")
+        lock_file = store.file("_runtime", "lock")
+        lock_file.unlink(missing_ok=True)
+        before = snapshot_tree(self.root)
+
+        server = self.start_server()
+        for url in ("/", "/api/overview", "/api/tasks", f"/api/tasks/{task_id}", "/api/archives"):
+            status, _, _ = self.request(server, "GET", url)
+            self.assertEqual(status, 200, url)
+
+        self.assertFalse(lock_file.exists())
+        self.assertEqual(before, snapshot_tree(self.root))
+
+    def test_overview_denominator_excludes_to_verify_and_archives(self):
+        store = self.install_workspace()
+        self.create_task(store, session="a1", title="Archived only item", status="done", verification="Archive proof")
+        self.control("uninstall", "--archive-data")
+        store = self.install_workspace()
+
+        self.create_task(store, session="t1", title="Task Todo", status="todo", next_step="Plan")
+        self.create_task(store, session="t2", title="Task Running", status="in_progress", next_step="Run benchmark")
+        self.create_task(store, session="t3", title="Task Waiting", status="waiting", next_step="Wait review")
+        self.create_task(store, session="t4", title="Task Blocked", status="blocked", next_step="Fix API")
+        self.create_task(store, session="t5", title="Task Done", status="done", verification="All tests passed")
+        write_json(store.file("history-todo", "to-verify.json"), [
+            {"key": "pending-1", "title": "Pending check 1", "status": "to_verify"},
+            {"key": "pending-2", "title": "Pending check 2", "status": "to_verify"},
+        ])
+
+        server = self.start_server()
+        status, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(status, 200)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["workspace_state"], "active")
+        self.assertEqual(data["project_name"], "demo project")
+        self.assertNotIn(str(self.root), raw.decode("utf-8"))
+        summary = data["summary"]
+        self.assertEqual(summary["total"], 5)
+        self.assertEqual(summary["done"], 1)
+        self.assertEqual(summary["incomplete"], 4)
+        self.assertEqual(summary["completion_rate"], 20.0)
+        self.assertEqual(summary["counts"], {"todo": 1, "in_progress": 1, "waiting": 1, "blocked": 1, "done": 1})
+        self.assertEqual(summary["to_verify_count"], 2)
+        self.assertEqual(data["archive_summary"]["valid_count"], 1)
+
+    def test_list_default_incomplete_search_filter_pagination_and_large_index(self):
+        store = self.install_workspace()
+        real_id = self.create_task(
+            store,
+            session="real",
+            title="Alpha pipeline",
+            status="blocked",
+            aliases=["beta-alias"],
+            next_step="Repair token parser",
+        )
+        self.create_task(store, session="done1", title="Finished job", status="done", verification="Verified")
+
+        tasks_file = store.file("task_abstract", "tasks.json")
+        existing = json.loads(tasks_file.read_text(encoding="utf-8"))
+        synthetic = [
+            {
+                "id": f"T-{i:012X}",
+                "title": f"Synthetic item {i}",
+                "aliases": [],
+                "status": "done" if i % 2 == 0 else "todo",
+                "summary": "Summary text",
+                "next": f"Step {i}",
+                "path": f".workspace-memory/task/T-{i:012X}/state.json",
+            }
+            for i in range(3000)
+        ]
+        write_json(tasks_file, [*synthetic, *existing])
+
+        server = self.start_server()
+        real_open = os.open
+        opened_task_states = []
+
+        def tracking_open(path, *args, **kwargs):
+            text = os.fspath(path)
+            if "/task/" in text and text.endswith("/state.json"):
+                opened_task_states.append(text)
+            return real_open(path, *args, **kwargs)
+
+        with patch("workspace_dashboard.os.open", side_effect=tracking_open):
+            st, _, raw = self.request(server, "GET", "/api/overview")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["summary"]["total"], 3002)
+
+            st, _, raw = self.request(server, "GET", "/api/tasks?page=1&page_size=25")
+            self.assertEqual(st, 200)
+            page = json.loads(raw)
+            self.assertEqual(len(page["items"]), 25)
+            self.assertEqual(page["total_filtered"], 1501)
+            self.assertTrue(all(item["status"] != "done" for item in page["items"]))
+            self.assertEqual(page["items"][0]["id"], real_id)
+
+            # Search by alias
+            st, _, raw = self.request(server, "GET", "/api/tasks?q=beta-alias")
+            self.assertEqual(st, 200)
+            self.assertEqual([row["id"] for row in json.loads(raw)["items"]], [real_id])
+
+            # Search by next step
+            st, _, raw = self.request(server, "GET", "/api/tasks?q=token+parser")
+            self.assertEqual(st, 200)
+            self.assertEqual([row["id"] for row in json.loads(raw)["items"]], [real_id])
+
+            # Filter done
+            st, _, raw = self.request(server, "GET", "/api/tasks?status=done&q=Finished")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(json.loads(raw)["items"]), 1)
+
+            self.assertEqual(opened_task_states, [])
+
+            # Detail opens only that task's state.json
+            st, _, raw = self.request(server, "GET", f"/api/tasks/{real_id}")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(opened_task_states), 1)
+            self.assertTrue(opened_task_states[0].endswith(f"/task/{real_id}/state.json"))
+
+    def test_update_status_next_done_guard_reopen_preserves_fields_and_hook_visibility(self):
+        store = self.install_workspace()
+        task_id = self.create_task(
+            store,
+            session="work-1",
+            title="Storage calibration",
+            status="in_progress",
+            summary="Measured baseline throughput.",
+            next_step="Check write latency",
+            aliases=["calib"],
+            evidence=["docs/proof.txt"],
+            paths=[{"host": "gpu-box", "path": "/data/calib", "purpose": "Calibration dataset"}],
+        )
+        server = self.start_server()
+        token = self.get_token(server)
+
+        st, _, raw = self.request(server, "GET", f"/api/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        detail = json.loads(raw)
+        self.assertEqual(detail["revision"], 1)
+        self.assertEqual(detail["evidence"], ["docs/proof.txt"])
+
+        # Marking done without verification is rejected
+        st, _, err = self.patch_task(server, task_id, {
+            "revision": 1,
+            "status": "done",
+            "next": "",
+            "verification": "   ",
+        }, token=token)
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"], "verification_required")
+        self.assertEqual(json.loads(store.task_file(task_id).read_text())["revision"], 1)
+
+        # Update status to blocked and edit next; existing evidence/summary/goal/aliases stay intact
+        st, _, updated = self.patch_task(server, task_id, {
+            "revision": 1,
+            "status": "blocked",
+            "next": "Waiting for SSD replacement",
+        }, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(updated["task"]["status"], "blocked")
+        self.assertEqual(updated["task"]["revision"], 2)
+        self.assertEqual(updated["task"]["next"], "Waiting for SSD replacement")
+        self.assertEqual(updated["task"]["evidence"], ["docs/proof.txt"])
+        self.assertEqual(updated["task"]["summary"], "Measured baseline throughput.")
+        self.assertEqual(updated["task"]["goal"], "Goal for Storage calibration")
+        self.assertEqual(updated["task"]["aliases"], ["calib"])
+        self.assertEqual(updated["overview"]["summary"]["counts"]["blocked"], 1)
+
+        # Mark done with verification
+        st, _, done_res = self.patch_task(server, task_id, {
+            "revision": 2,
+            "status": "done",
+            "next": "",
+            "verification": "Verified p99 latency under 4ms in docs/proof.txt",
+        }, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(done_res["task"]["status"], "done")
+        self.assertEqual(done_res["task"]["revision"], 3)
+        self.assertEqual(done_res["overview"]["summary"]["done"], 1)
+        self.assertEqual(done_res["overview"]["summary"]["completion_rate"], 100.0)
+
+        # Reopen completed task
+        st, _, reopened = self.patch_task(server, task_id, {
+            "revision": 3,
+            "status": "in_progress",
+            "next": "Recheck after firmware upgrade",
+        }, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(reopened["task"]["status"], "in_progress")
+        self.assertEqual(reopened["task"]["revision"], 4)
+        self.assertEqual(reopened["task"]["verification"], "Verified p99 latency under 4ms in docs/proof.txt")
+        self.assertEqual(reopened["task"]["evidence"], ["docs/proof.txt"])
+        self.assertEqual(reopened["overview"]["summary"]["done"], 0)
+
+        # Verify journal provenance and hook visibility
+        journals = sorted(store.file("_journal").glob("*.json"))
+        last_journal = json.loads(journals[-1].read_text(encoding="utf-8"))
+        self.assertEqual(last_journal["client"], "dashboard")
+        self.assertEqual(last_journal["revision"], 4)
+
+        hook_resp = store.hook("claude", {
+            "cwd": str(self.docs),
+            "session_id": "verify-hook",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": f"Continue {task_id}",
+        })
+        ctx = hook_resp["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Recheck after firmware upgrade", ctx)
+        self.assertIn('"revision":4', ctx)
+        self.assertIn('"client":"codex","summary":"Measured baseline throughput."', ctx)
+
+        # Doctor remains healthy after dashboard commits
+        doctor = json.loads(self.control("doctor").stdout)
+        self.assertEqual(doctor["status"], "installed")
+        self.assertEqual(doctor["checks"]["ledger"]["state"], "current")
+
+    def test_update_next_on_completed_task_keeps_file_evidence_and_progress_source(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="file-proof", title="Evidence-only completion", status="done")
+        before = json.loads(store.task_file(task_id).read_bytes())
+        server = self.start_server()
+        st, _, response = self.patch_task(server, task_id, {"revision": 1, "next": "Revisit at next release"})
+        self.assertEqual(st, 200)
+        self.assertEqual(response["task"]["status"], "done")
+        after = json.loads(store.task_file(task_id).read_bytes())
+        self.assertEqual(after["revision"], 2)
+        for field in ("recent", "evidence", "path_ids", "verification"):
+            self.assertEqual(before[field], after[field])
+
+    def test_patch_rechecks_registration_after_acquiring_workspace_lock(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="detach-race", title="Stop before save")
+        server = self.start_server()
+        original_lock = Workspace.lock
+
+        @contextmanager
+        def detach_then_lock(workspace):
+            self.control("uninstall")
+            with original_lock(workspace):
+                yield
+
+        with patch.object(Workspace, "lock", detach_then_lock):
+            st, _, err = self.patch_task(server, task_id, {"revision": 1, "status": "waiting"})
+        self.assertEqual(st, 403)
+        self.assertEqual(err["error"], "workspace_detached")
+        self.assertEqual(json.loads(store.task_file(task_id).read_bytes())["revision"], 1)
+
+    def test_concurrent_conflict_returns_409_both_directions(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="c1", title="Shared task", status="in_progress")
+        server = self.start_server()
+        token = self.get_token(server)
+
+        # Another client (Codex) updates revision 1 -> 2
+        ctx = store.hook("codex", {
+            "cwd": str(self.docs),
+            "session_id": "other-client",
+            "hook_event_name": "UserPromptSubmit",
+            "turn_id": "turn-2",
+            "prompt": f"Continue {task_id}",
+        })["hookSpecificOutput"]["additionalContext"]
+        turn_id = re.search(r"workspace_agent\.py record ([0-9a-f]+)", ctx).group(1)
+        self.assertEqual(store.record_update(turn_id, {
+            "task_id": task_id,
+            "status": "waiting",
+            "summary": "Codex updated first.",
+            "next": "Codex next step",
+        }, self.root), "applied")
+
+        # Stale dashboard PATCH with revision=1 must return 409 and NOT overwrite
+        st, _, conflict = self.patch_task(server, task_id, {
+            "revision": 1,
+            "status": "blocked",
+            "next": "Stale dashboard draft",
+        }, token=token)
+        self.assertEqual(st, 409)
+        self.assertEqual(conflict["error"], "conflict")
+        self.assertEqual(conflict["latest_revision"], 2)
+        disk_state = json.loads(store.task_file(task_id).read_text(encoding="utf-8"))
+        self.assertEqual(disk_state["status"], "waiting")
+        self.assertEqual(disk_state["next"], "Codex next step")
+
+        # Reverse: Codex starts a turn at rev 2, Dashboard updates rev 2 -> 3, then Codex tries to record
+        ctx2 = store.hook("codex", {
+            "cwd": str(self.docs),
+            "session_id": "stale-codex",
+            "hook_event_name": "UserPromptSubmit",
+            "turn_id": "turn-3",
+            "prompt": f"Continue {task_id}",
+        })["hookSpecificOutput"]["additionalContext"]
+        stale_turn = re.search(r"workspace_agent\.py record ([0-9a-f]+)", ctx2).group(1)
+
+        st, _, ok = self.patch_task(server, task_id, {
+            "revision": 2,
+            "status": "blocked",
+            "next": "Dashboard won cleanly",
+        }, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(ok["task"]["revision"], 3)
+
+        self.assertEqual(store.record_update(stale_turn, {
+            "task_id": task_id,
+            "status": "todo",
+            "summary": "Stale codex write",
+            "next": "Should not overwrite",
+        }, self.root), "conflict")
+        self.assertEqual(json.loads(store.task_file(task_id).read_text())["next"], "Dashboard won cleanly")
+
+    def test_read_only_mode_and_detached_workspace_block_writes(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="ro1", title="Read only check", status="todo")
+
+        ro_server = self.start_server(read_only=True)
+        token = self.get_token(ro_server)
+        st, _, raw = self.request(ro_server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertTrue(ov["read_only"])
+        self.assertFalse(ov["writable"])
+
+        st, _, raw = self.request(ro_server, "GET", f"/api/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(raw)["editable"])
+
+        st, _, err = self.patch_task(ro_server, task_id, {"revision": 1, "status": "in_progress"}, token=token)
+        self.assertEqual(st, 403)
+        self.assertEqual(err["error"], "read_only")
+
+        # Detached workspace (after uninstall without archiving)
+        self.control("uninstall")
+        rw_server = self.start_server(read_only=False)
+        rw_token = self.get_token(rw_server)
+        st, _, raw = self.request(rw_server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["workspace_state"], "detached")
+        self.assertFalse(ov["writable"])
+        st, _, err = self.patch_task(rw_server, task_id, {"revision": 1, "status": "in_progress"}, token=rw_token)
+        self.assertEqual(st, 403)
+        self.assertEqual(err["error"], "workspace_detached")
+
+    def test_archives_only_browsing_and_invalid_archive_isolation(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="ar1", title="Historic milestone", status="done", verification="Signed off")
+        self.control("uninstall", "--archive-data")
+        archive_dir = next((self.root / ".workspace-agent-archives").iterdir())
+
+        # Create an invalid archive sibling (corrupted install.json) and a symlink archive
+        bad_dir = self.root / ".workspace-agent-archives" / "20260101T000000Z-broken"
+        (bad_dir / ".workspace-agent").mkdir(parents=True)
+        (bad_dir / ".workspace-agent" / "install.json").write_text("{}\n", encoding="utf-8")
+        sym_dir = self.root / ".workspace-agent-archives" / "20260102T000000Z-linked"
+        sym_dir.symlink_to(self.tmp)
+
+        before = snapshot_tree(self.root)
+        server = self.start_server()
+
+        st, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["workspace_state"], "archives_only")
+        self.assertEqual(ov["summary"]["total"], 0)
+        self.assertEqual(ov["archive_summary"]["valid_count"], 1)
+        self.assertEqual(ov["archive_summary"]["invalid_count"], 2)
+
+        st, _, raw = self.request(server, "GET", "/api/archives")
+        self.assertEqual(st, 200)
+        catalog = json.loads(raw)
+        self.assertEqual([item["name"] for item in catalog["valid"]], [archive_dir.name])
+        self.assertEqual(len(catalog["invalid"]), 2)
+
+        st, _, raw = self.request(server, "GET", f"/api/archives/{archive_dir.name}/tasks")
+        self.assertEqual(st, 200)
+        ar_tasks = json.loads(raw)
+        self.assertTrue(ar_tasks["archive"]["read_only"])
+        self.assertEqual([item["id"] for item in ar_tasks["items"]], [task_id])
+
+        st, _, raw = self.request(server, "GET", f"/api/archives/{archive_dir.name}/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        ar_detail = json.loads(raw)
+        self.assertFalse(ar_detail["editable"])
+        self.assertTrue(ar_detail["read_only_snapshot"])
+        self.assertEqual(ar_detail["title"], "Historic milestone")
+
+        # Invalid or symlinked archive cannot be opened
+        for bad_name in (bad_dir.name, sym_dir.name, "../outside"):
+            st, _, _ = self.request(server, "GET", f"/api/archives/{bad_name}/tasks")
+            self.assertIn(st, (400, 404, 422))
+
+        # No auto-init or auto-restore occurred
+        self.assertFalse((self.root / ".workspace-memory").exists())
+        self.assertEqual(before, snapshot_tree(self.root))
+
+        (archive_dir / ".workspace-memory/history-todo/status.json").unlink()
+        st, _, raw = self.request(server, "GET", "/api/archives")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["valid"], [])
+        st, _, _ = self.request(server, "GET", f"/api/archives/{archive_dir.name}/tasks/{task_id}")
+        self.assertEqual(st, 422)
+
+    def test_legacy_managed_agent_layout_and_unmanaged_agent_folder(self):
+        # Unmanaged plain AGENT/ folder must be reported as missing
+        (self.root / "AGENT").mkdir()
+        (self.root / "AGENT" / "notes.txt").write_text("unrelated\n", encoding="utf-8")
+        server = self.start_server()
+        st, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["workspace_state"], "missing")
+        (self.root / "AGENT" / "notes.txt").unlink()
+        (self.root / "AGENT").rmdir()
+
+        # Managed legacy AGENT/ layout supports full read + writeback
+        self.install_workspace()
+        self.control("migrate", "--rollback")
+        store = Workspace(self.root)
+        self.assertEqual(store.agent.name, "AGENT")
+        task_id = self.create_task(store, session="leg1", title="Legacy layout task", status="todo")
+
+        token = self.get_token(server)
+        st, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["layout"], "AGENT")
+        self.assertTrue(ov["writable"])
+
+        st, _, updated = self.patch_task(server, task_id, {
+            "revision": 1,
+            "status": "in_progress",
+            "next": "Updated in legacy AGENT layout",
+        }, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(updated["task"]["next"], "Updated in legacy AGENT layout")
+        doctor = json.loads(self.control("doctor").stdout)
+        self.assertEqual(doctor["status"], "installed")
+        self.assertEqual(doctor["checks"]["data_directory"], "AGENT")
+
+    def test_security_boundaries_host_origin_token_traversal_and_symlinks(self):
+        store = self.install_workspace()
+        task_id = self.create_task(store, session="sec1", title="Security check", status="in_progress")
+        server = self.start_server()
+        token = self.get_token(server)
+
+        # Static HTML asset has no external CDN / URLs
+        html_src = DASHBOARD_HTML.read_text(encoding="utf-8")
+        self.assertNotRegex(html_src, r"https?://")
+        self.assertNotIn("innerHTML", html_src)
+
+        # Host header restriction
+        for bad_host in (f"evil.example:{server.server_port}", f"localhost:{server.server_port}", "127.0.0.1:9999"):
+            st, _, _ = self.request(server, "GET", "/api/overview", headers={"Host": bad_host}, use_default_host=False)
+            self.assertEqual(st, 403, bad_host)
+
+        # Origin, token, Sec-Fetch-Site, Content-Type guards on PATCH
+        st, _, _ = self.patch_task(server, task_id, {"revision": 1, "status": "waiting"}, token=token, origin="http://evil.example")
+        self.assertEqual(st, 403)
+        st, _, _ = self.patch_task(server, task_id, {"revision": 1, "status": "waiting"}, token="wrong-token")
+        self.assertEqual(st, 403)
+        st, _, _ = self.patch_task(server, task_id, {"revision": 1, "status": "waiting"}, token="invalid-é")
+        self.assertEqual(st, 403)
+        st, _, _ = self.patch_task(
+            server, task_id, {"revision": 1, "status": "waiting"}, token=token,
+            extra_headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(st, 403)
+        st, _, _ = self.patch_task(server, task_id, {"revision": 1, "status": "waiting"}, token=token, content_type="text/plain")
+        self.assertEqual(st, 415)
+
+        # Traversal IDs rejected
+        for bad_id in ("..%2F..%2Fetc%2Fpasswd", "T-NOTVALID", "T-000000000000"):
+            st, _, _ = self.request(server, "GET", f"/api/tasks/{bad_id}")
+            self.assertIn(st, (400, 404))
+
+        # Malicious path in tasks.json is never trusted
+        tasks_path = store.file("task_abstract", "tasks.json")
+        rows = json.loads(tasks_path.read_text(encoding="utf-8"))
+        rows[0]["path"] = "../../../outside-secret.txt"
+        write_json(tasks_path, rows)
+        st, _, raw = self.request(server, "GET", f"/api/tasks/{task_id}")
+        self.assertEqual(st, 200)
+        self.assertNotIn("TOP-SECRET-OUTSIDE-CONTENT", raw.decode("utf-8"))
+
+        # Symlink replacing task state.json is rejected and never leaks content or absolute path
+        state_file = store.task_file(task_id)
+        state_file.unlink()
+        state_file.symlink_to(self.secret)
+        st, _, raw = self.request(server, "GET", f"/api/tasks/{task_id}")
+        self.assertEqual(st, 500)
+        text = raw.decode("utf-8")
+        self.assertNotIn("TOP-SECRET-OUTSIDE-CONTENT", text)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn(str(self.secret), text)
+
+    def test_cli_ephemeral_port_and_clean_shutdown(self):
+        store = self.install_workspace()
+        self.create_task(store, session="cli1", title="CLI smoke", status="in_progress")
+        proc = subprocess.Popen(
+            [sys.executable, str(DASHBOARD_SCRIPT), "--workspace", str(self.root), "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline()
+            match = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+            self.assertIsNotNone(match, f"Unexpected startup line: {line!r}")
+            port = int(match.group(1))
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/overview")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body["summary"]["total"], 1)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

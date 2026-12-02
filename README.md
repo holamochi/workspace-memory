@@ -106,6 +106,16 @@ python3 .workspace-agent/workspace_agent.py candidates "安装验收"
 
 </details>
 
+## 本地任务看板
+
+可在本地回环地址启动单项目 HTML 看板，查看当前正式任务的进度分布、筛选搜索与详情，并更新任务状态、下一步与核验依据，同时在独立页签只读浏览已分离的历史归档快照。写回复用现有事务锁、版本校验和账本，客户端钩子会直接看到最新进展。
+
+```sh
+python3 skills/workspace-agent/scripts/workspace_dashboard.py --workspace "/absolute/path/to/your/project"
+```
+
+默认监听 `http://127.0.0.1:8765/`。用 `--port <端口>` 指定端口（`0` 表示自动分配），用 `--read-only` 开启只读预览。归档页显示最近 100 份归档快照。
+
 ## 升级与停用
 
 更新技能后，在每个已接入项目上运行 `init` 以更新项目内的运行脚本并保留数据目录。需要保持单客户端接入时，传入原来的 `--clients` 选项。升级后的新回合通过 `record` 写回，升级前已经开始的回合仍兼容原有写回格式。
