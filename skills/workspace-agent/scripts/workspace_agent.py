@@ -70,8 +70,9 @@ WRITE_GUIDANCE = (
     "and aliases) for distinct new work. "
     "Set status (todo|in_progress|waiting|blocked|done), summary, next, evidence (relative paths) and verification. "
     "Optional paths and memory are arrays. Path entries accept path, purpose and host for absolute SSH paths. "
-    "Memory entries accept title, content, aliases, evidence and supersedes for a correction. If task ownership "
-    "is unclear, submit only the memory array with a searchable title and the verified result, source and next step. "
+    "Keep one-off results and progress in tasks. Put reusable decisions, methods or verified current facts in memory. "
+    "Search with `candidates` before adding memory, keep a stable title and pass supersedes for replaced notes. "
+    "For reusable facts with no clear task, submit only the memory array. "
     "When starting or checking training/evaluation, verify log progress and follow run_estimate in the skill. "
     "The final answer covers only the requested work and its verification. Record silently; keep any writeback "
     "acknowledgment, filing decision or payload in tool activity. "
@@ -93,6 +94,12 @@ def prompt_text(value):
 
 def task_phrase(value):
     return " ".join(value.strip(" \t\r\n。.!！?？").casefold().split())
+
+
+def memory_replacements(value):
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else items(value, "supersedes", 20)
 
 
 def session_state(turn, last_task):
@@ -668,20 +675,25 @@ class Workspace:
                 local_path(self.root, path) for path in items(row.get("evidence", evidence), "memory evidence", 5)
             ))
             supersedes = row.get("supersedes")
-            if supersedes is not None:
-                if not isinstance(supersedes, str) or supersedes not in active or supersedes in replaced:
-                    raise ValueError("supersedes must identify one active memory")
-                replaced.add(supersedes)
-            else:
-                duplicate = any(
-                    row["title"] == title and row["content_hash"] == digest(content)
-                    for row in active.values()
-                )
-                if duplicate or any(row["title"] == title and row["content"] == content for row in records):
-                    continue
+            replacements = memory_replacements(supersedes)
+            for target in replacements:
+                if not isinstance(target, str) or target not in active or target in replaced:
+                    raise ValueError("supersedes must identify distinct active memories")
+                replaced.add(target)
+            content_hash = digest(content)
+            scope = [note for note in active.values() if note["task_id"] == task_id and note["id"] not in replaced]
+            scope.extend(records)
+            matching_title = [note for note in scope if task_phrase(note["title"]) == task_phrase(title)]
+            same_content = any(note["content_hash"] == content_hash for note in scope)
+            if any(note["content_hash"] != content_hash for note in matching_title) or (
+                replacements and (matching_title or same_content)
+            ):
+                raise ValueError("Use candidates to find the current memory and include its ID in supersedes")
+            if same_content:
+                continue
             records.append({
                 "id": "M-" + digest(turn["id"], str(n))[:12].upper(), "title": title, "content": content,
-                "summary": clip(content, 200), "content_hash": digest(content),
+                "summary": clip(content, 200), "content_hash": content_hash,
                 "aliases": aliases(row.get("aliases", [])), "supersedes": supersedes,
                 "source_event": turn["id"], "task_id": task_id, "evidence": source_paths,
                 "state": "active",
@@ -808,8 +820,8 @@ class Workspace:
         for memory in record["memory"]:
             metadata = {key: value for key, value in memory.items() if key != "content"}
             metadata["created_at"] = record["at"]
-            if memory["supersedes"]:
-                target = self.file("memory_index", f"{memory['supersedes']}.json")
+            for memory_id in memory_replacements(memory["supersedes"]):
+                target = self.file("memory_index", f"{memory_id}.json")
                 old = read_json(target)
                 old.update(state="superseded", replaced_by=memory["id"])
                 write_json(target, old)

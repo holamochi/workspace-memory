@@ -133,6 +133,45 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in statuses["done"]], [task])
         self.assertEqual(statuses["waiting"], [])
 
+    def test_project_memory_reuses_topics_and_preserves_replaced_notes(self):
+        def save(title, content, replacements=None):
+            context = self.submit("codex", "memory-maintainer", title, legacy=False)
+            turn_id, _ = self.recording_command(context)
+            note = {"title": title, "content": content}
+            if replacements is not None:
+                note["supersedes"] = replacements
+            return self.store.record_update(turn_id, {"memory": [note]}, self.root)
+
+        def memory_index():
+            return json.loads(self.store.file("memory_index", "index.json").read_bytes())
+
+        self.assertEqual(save("Archive handoff", "Use the original bundle."), "applied")
+        self.assertEqual(save("Bundle for handoff", "Use the original bundle."), "no_change")
+        with self.assertRaisesRegex(ValueError, "include its ID in supersedes"):
+            save("archive handoff。", "Use the verified copy.")
+        self.assertEqual(save("Where to find the files", "Check the release directory."), "applied")
+        earlier = {row["title"]: row["id"] for row in memory_index()}
+        with self.assertRaisesRegex(ValueError, "include its ID in supersedes"):
+            save("Archive handoff", "Check the release directory.", earlier["Archive handoff"])
+        originals = {
+            ref: self.store.file("memory", f"{ref}.md").read_bytes() for ref in earlier.values()
+        }
+        self.assertEqual(
+            save("Archive handoff", "Verify the bundle in the release directory.", list(originals)), "applied"
+        )
+        with self.store.lock():
+            self.assertEqual(self.store.checkpoint(), 3)
+            write_json(self.store.file("_runtime", "checkpoint.json"), {"sequence": 2})
+            self.store.reconcile()
+            self.assertEqual(self.store.checkpoint(), 3)
+        rows = {row["id"]: row for row in memory_index()}
+        active = [row for row in rows.values() if row["state"] == "active"]
+        self.assertEqual([row["title"] for row in active], ["Archive handoff"])
+        for ref, body in originals.items():
+            self.assertEqual(rows[ref]["state"], "superseded")
+            self.assertEqual(rows[ref]["replaced_by"], active[0]["id"])
+            self.assertEqual(self.store.file("memory", f"{ref}.md").read_bytes(), body)
+
     def test_stale_conflict_and_traversal(self):
         task = self.create()
         self.submit("codex", "writer", task, "work")
