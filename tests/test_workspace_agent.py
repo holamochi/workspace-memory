@@ -36,6 +36,15 @@ def current_task(context):
     return json.loads(line[len(prefix):]) if line else None
 
 
+def evaluation_samples():
+    return {
+        "kind": "evaluation", "unit": "sample", "total": 180,
+        "start": {"at": "2026-12-02T10:00:00+08:00", "completed": 20},
+        "latest": {"at": "2026-12-02T02:00:20Z", "completed": 60},
+        "source": "reports/evaluation.log counted samples",
+    }
+
+
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="workspace-agent-tests-")
@@ -233,6 +242,82 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer current"):
             self.store.record_update(other_id, {"memory": [{"title": "Late", "content": "Interrupted"}]}, self.root)
         self.assertEqual(self.store.checkpoint(), 2)
+
+    def test_run_estimate_is_computed_and_preserved_during_an_active_run(self):
+        estimate = evaluation_samples()
+        context = self.submit("codex", "evaluate", "新建任务：分批评测", legacy=False)
+        _, command = self.recording_command(context)
+        creation = {"new_task": {"title": "分批评测", "goal": "评完全部样本"}, "status": "in_progress",
+                    "summary": "稳定推进，已核对日志。", "run_estimate": estimate}
+        report = subprocess.check_output(command, input=json.dumps(creation), text=True, cwd=self.docs)
+        self.assertEqual(json.loads(report), {"outcome": "applied"})
+
+        def index_row():
+            return json.loads(self.store.file("task_abstract", "tasks.json").read_bytes())[0]
+
+        task = index_row()["id"]
+        common = {"task_id": task, "status": "in_progress", "summary": "继续核对。"}
+
+        def record(**changes):
+            context = self.submit("claude", "handoff", task, legacy=False)
+            turn_id, _ = self.recording_command(context)
+            self.assertEqual(self.store.record_update(turn_id, {**common, **changes}, self.root), "applied")
+
+        expected = {**estimate, "start": {"at": "2026-12-02T02:00:00+00:00", "completed": 20},
+                    "latest": {"at": "2026-12-02T02:00:20+00:00", "completed": 60},
+                    "rate": 2, "finish_at": "2026-12-02T02:01:20+00:00"}
+        self.assertEqual(index_row()["run_estimate"], expected)
+        self.assertEqual(json.loads(self.store.task_file(task).read_bytes())["run_estimate"], expected)
+        handoff = self.submit("codex", "other-client", task, legacy=False)
+        self.assertLessEqual(len(handoff.encode("utf-8")), MAX_CONTEXT_BYTES)
+        self.assertEqual(current_task(handoff)["run_estimate"]["finish_at"], expected["finish_at"])
+        self.assertNotIn(estimate["source"], handoff)
+
+        record(summary="继续这一阶段，验收材料准备中。")
+        self.assertEqual(index_row()["run_estimate"], expected)
+        stale_turn, _ = self.recording_command(handoff)
+        self.assertEqual(self.store.record_update(stale_turn, {**common, "run_estimate": None}, self.root), "conflict")
+        record(run_estimate={**estimate, "latest": {"at": "2026-12-02T02:00:50Z", "completed": 100}})
+        self.assertEqual(index_row()["run_estimate"]["finish_at"], "2026-12-02T02:01:40+00:00")
+
+        record(run_estimate=None, summary="已重启，等待新的读数。")
+        self.assertEqual(index_row()["status"], "in_progress")
+        self.assertNotIn("run_estimate", index_row())
+        record(run_estimate={
+            **estimate, "total": 11,
+            "start": {"at": "2026-12-02T02:00:20.000001Z", "completed": 0},
+            "latest": {"at": "2026-12-02T02:00:20.000002Z", "completed": 10},
+        })
+        self.assertEqual(index_row()["run_estimate"]["finish_at"], "2026-12-02T02:00:20.000003+00:00")
+        record(run_estimate=estimate)
+        record(status="done", verification="已核对全部样本。")
+        self.assertNotIn("run_estimate", index_row())
+        self.assertNotIn("run_estimate", json.loads(self.store.task_file(task).read_bytes()))
+        self.control("doctor")
+
+    def test_run_estimate_requires_measured_progress_and_an_active_run(self):
+        task = self.create()
+        context = self.submit("codex", "samples", task, legacy=False)
+        turn_id, _ = self.recording_command(context)
+        update = {"task_id": task, "status": "in_progress", "summary": "Attempting a progress update."}
+        estimate = evaluation_samples()
+        for overrides, reason in (
+            ({"kind": "code"}, "training or evaluation"),
+            ({"total": True}, "integer"),
+            ({"latest": {**estimate["latest"], "completed": 20}}, "advancing"),
+            ({"latest": {**estimate["latest"], "completed": 180}}, "below the total"),
+            ({"latest": {**estimate["latest"], "at": "2026-12-02T02:00:00Z"}}, "advancing times"),
+            ({"latest": {**estimate["latest"], "at": "2026-12-02T02:00:20"}}, "time zone"),
+            ({"rate": 2}, "Invalid run_estimate fields"),
+            ({"finish_at": "2026-12-02T02:01:20Z"}, "Invalid run_estimate fields"),
+        ):
+            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, reason):
+                self.store.record_update(turn_id, {**update, "run_estimate": {**estimate, **overrides}}, self.root)
+        with self.assertRaisesRegex(ValueError, "in-progress task"):
+            self.store.record_update(turn_id, {**update, "status": "waiting", "run_estimate": estimate}, self.root)
+        self.assertEqual(self.store.checkpoint(), 1)
+        self.assertEqual(self.store.record_update(turn_id, update, self.root), "applied")
+        self.assertNotIn("run_estimate", json.loads(self.store.task_file(task).read_bytes()))
 
     def test_ambiguous_work_is_remembered_at_project_level_without_touching_candidates(self):
         for i in range(3):

@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,17 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import install_workspace as installer
-from workspace_agent import MAX_UPDATE_BYTES, STATES, Workspace, clip, digest, local_path, text_field
+from workspace_agent import (
+    MAX_UPDATE_BYTES,
+    RUN_ESTIMATE_KINDS,
+    RUN_ESTIMATE_UNITS,
+    STATES,
+    Workspace,
+    clip,
+    digest,
+    local_path,
+    text_field,
+)
 from workspace_diagnostics import ARCHIVE_NAME
 
 
@@ -41,8 +52,11 @@ MAX_METADATA_BYTES = 16 * 1024
 MAX_DETAIL_BYTES = 64 * 1024
 MAX_INDEX_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_SCAN = 100
+MAX_OVERVIEW_ACTIVE_RUNS = 8
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
+RUN_ESTIMATE_FIELDS = frozenset(("kind", "unit", "total", "start", "latest", "rate", "finish_at", "source"))
+RUN_ESTIMATE_POINT_FIELDS = frozenset(("at", "completed"))
 INCOMPLETE_STATES = frozenset(("todo", "in_progress", "waiting", "blocked"))
 STATUS_PRIORITY = {
     "in_progress": 0,
@@ -188,7 +202,70 @@ def _parse_archive_time(name: str) -> str | None:
         return None
 
 
-def _normalize_index_rows(raw_rows: list) -> list[dict]:
+def _parse_utc_iso(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 40:
+        return None
+    normalized = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return dt if dt.utcoffset() == timedelta(0) else None
+
+
+def _validate_run_estimate(raw: object) -> dict | None:
+    if not isinstance(raw, dict) or raw.keys() != RUN_ESTIMATE_FIELDS:
+        return None
+    kind = raw.get("kind")
+    unit = raw.get("unit")
+    total = raw.get("total")
+    start = raw.get("start")
+    latest = raw.get("latest")
+    rate = raw.get("rate")
+    if kind not in RUN_ESTIMATE_KINDS or unit not in RUN_ESTIMATE_UNITS:
+        return None
+    if type(total) is not int or not 0 < total < 2**53:
+        return None
+    if not isinstance(start, dict) or start.keys() != RUN_ESTIMATE_POINT_FIELDS:
+        return None
+    if not isinstance(latest, dict) or latest.keys() != RUN_ESTIMATE_POINT_FIELDS:
+        return None
+    start_completed = start.get("completed")
+    latest_completed = latest.get("completed")
+    if type(start_completed) is not int or type(latest_completed) is not int:
+        return None
+    if not 0 <= start_completed < latest_completed < total:
+        return None
+    start_dt = _parse_utc_iso(start.get("at"))
+    latest_dt = _parse_utc_iso(latest.get("at"))
+    finish_dt = _parse_utc_iso(raw.get("finish_at"))
+    if start_dt is None or latest_dt is None or finish_dt is None:
+        return None
+    if latest_dt <= start_dt or finish_dt <= latest_dt:
+        return None
+    if type(rate) not in (int, float) or rate <= 0:
+        return None
+    try:
+        if not math.isfinite(rate):
+            return None
+        text_field(raw.get("source"), "run_estimate source", 250, True)
+    except (OverflowError, ValueError):
+        return None
+    return {
+        "kind": kind,
+        "unit": unit,
+        "total": total,
+        "start": {"at": start_dt.isoformat(), "completed": start_completed},
+        "latest": {"at": latest_dt.isoformat(), "completed": latest_completed},
+        "rate": rate,
+        "finish_at": finish_dt.isoformat(),
+    }
+
+
+def _normalize_index_rows(raw_rows: list, *, include_run_estimate: bool = True) -> list[dict]:
     rows = []
     seen = set()
     for item in raw_rows:
@@ -207,7 +284,7 @@ def _normalize_index_rows(raw_rows: list) -> list[dict]:
         next_step = item.get("next", "")
         revision = item.get("revision")
         seen.add(task_id)
-        rows.append({
+        row = {
             "id": task_id,
             "title": title,
             "status": status,
@@ -215,8 +292,38 @@ def _normalize_index_rows(raw_rows: list) -> list[dict]:
             "summary": summary if isinstance(summary, str) else "",
             "next": next_step if isinstance(next_step, str) else "",
             "revision": revision if type(revision) is int and revision >= 0 else None,
-        })
+        }
+        if include_run_estimate and status == "in_progress":
+            estimate = _validate_run_estimate(item.get("run_estimate"))
+            if estimate is not None:
+                row["run_estimate"] = estimate
+        rows.append(row)
     return rows
+
+
+def _summarize_active_runs(rows: list[dict]) -> dict:
+    active = [row for row in rows if row["status"] == "in_progress" and "run_estimate" in row]
+    active.sort(
+        key=lambda row: (
+            row["run_estimate"]["finish_at"],
+            row["title"].casefold(),
+            row["id"],
+        )
+    )
+    items = [
+        {
+            "id": row["id"],
+            "title": row["title"],
+            "status": row["status"],
+            "run_estimate": row["run_estimate"],
+        }
+        for row in active[:MAX_OVERVIEW_ACTIVE_RUNS]
+    ]
+    return {
+        "total": len(active),
+        "truncated": len(active) > MAX_OVERVIEW_ACTIVE_RUNS,
+        "items": items,
+    }
 
 
 def _read_to_verify_count(data_dir: Path, base_root: Path) -> int:
@@ -276,8 +383,9 @@ def _filter_and_paginate(rows: list[dict], status_filter: str, query: str, sort_
     total_pages = max(1, (total_filtered + page_size - 1) // page_size)
     clamped_page = min(page, total_pages)
     start = (clamped_page - 1) * page_size
-    page_items = [
-        {
+    page_items = []
+    for row in filtered[start:start + page_size]:
+        entry = {
             "id": row["id"],
             "title": row["title"],
             "status": row["status"],
@@ -285,8 +393,9 @@ def _filter_and_paginate(rows: list[dict], status_filter: str, query: str, sort_
             "summary": row["summary"],
             "next": row["next"],
         }
-        for row in filtered[start:start + page_size]
-    ]
+        if "run_estimate" in row:
+            entry["run_estimate"] = row["run_estimate"]
+        page_items.append(entry)
     return {
         "items": page_items,
         "total_filtered": total_filtered,
@@ -303,10 +412,15 @@ def _safe_relative_label(value: str) -> str | None:
     return cleaned
 
 
-def _read_task_detail(data_dir: Path, base_root: Path, task_id: str, *, editable: bool) -> dict:
+def _read_task_detail(
+    data_dir: Path, base_root: Path, task_id: str, *, editable: bool, include_run_estimate: bool = True
+) -> dict:
     if not TASK_ID_RE.fullmatch(task_id):
         raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_task_id", "任务标识无效")
-    rows = _normalize_index_rows(_read_safe_json(data_dir / "task_abstract" / "tasks.json", base_root, list, MAX_INDEX_BYTES))
+    rows = _normalize_index_rows(
+        _read_safe_json(data_dir / "task_abstract" / "tasks.json", base_root, list, MAX_INDEX_BYTES),
+        include_run_estimate=False,
+    )
     if not any(row["id"] == task_id for row in rows):
         raise ApiError(HTTPStatus.NOT_FOUND, "task_not_found", "未找到对应的正式任务")
 
@@ -367,7 +481,7 @@ def _read_task_detail(data_dir: Path, base_root: Path, task_id: str, *, editable
     aliases_raw = state.get("aliases", [])
     aliases = [a for a in aliases_raw if isinstance(a, str)] if isinstance(aliases_raw, list) else []
 
-    return {
+    detail = {
         "id": task_id,
         "revision": state["revision"],
         "title": state.get("title") if isinstance(state.get("title"), str) else "",
@@ -384,6 +498,11 @@ def _read_task_detail(data_dir: Path, base_root: Path, task_id: str, *, editable
         "updated_at": state.get("updated_at") if isinstance(state.get("updated_at"), str) else "",
         "editable": editable,
     }
+    if include_run_estimate and state["status"] == "in_progress":
+        estimate = _validate_run_estimate(state.get("run_estimate"))
+        if estimate is not None:
+            detail["run_estimate"] = estimate
+    return detail
 
 
 class DashboardService:
@@ -487,8 +606,10 @@ class DashboardService:
 
         if active.get("rows") is not None:
             summary = _summarize_rows(active["rows"], active["to_verify"])
+            active_runs = _summarize_active_runs(active["rows"])
         else:
             summary = _summarize_rows([], 0)
+            active_runs = _summarize_active_runs([])
 
         return {
             "project_name": self.root.name or "工作区",
@@ -499,6 +620,7 @@ class DashboardService:
             "writable": writable,
             "notice": notice,
             "summary": summary,
+            "active_runs": active_runs,
             "archive_summary": {
                 "state": archives["state"],
                 "valid_count": len(archives["valid"]),
@@ -704,7 +826,7 @@ class DashboardService:
             installer.check_bundle(plan, archive_root / ".workspace-agent", manifest["bundle"], fresh=False, doctor=True)
             installer.check_workspace(plan, data_dir / "workspace.json", manifest, fresh=False, doctor=True)
             raw_rows = _read_safe_json(data_dir / "task_abstract" / "tasks.json", archive_root, list, MAX_INDEX_BYTES)
-            return archive_root, data_dir, _normalize_index_rows(raw_rows), _read_to_verify_count(data_dir, archive_root)
+            return archive_root, data_dir, _normalize_index_rows(raw_rows, include_run_estimate=False), _read_to_verify_count(data_dir, archive_root)
         except ApiError:
             raise
         except SAFE_ERRORS as exc:
@@ -731,7 +853,7 @@ class DashboardService:
 
     def get_archive_task_detail(self, archive_name: str, task_id: str) -> dict:
         archive_root, data_dir, _, _ = self._resolve_valid_archive(archive_name)
-        detail = _read_task_detail(data_dir, archive_root, task_id, editable=False)
+        detail = _read_task_detail(data_dir, archive_root, task_id, editable=False, include_run_estimate=False)
         detail["archive_name"] = archive_name
         detail["read_only_snapshot"] = True
         return detail

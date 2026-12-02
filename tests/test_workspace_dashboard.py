@@ -680,6 +680,222 @@ class WorkspaceDashboardTests(DashboardTestBase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def _make_run_estimate(
+        self,
+        *,
+        kind: str = "training",
+        unit: str = "step",
+        total: int = 4000,
+        start_at: str = "2026-12-02T04:00:00Z",
+        start_completed: int = 800,
+        latest_at: str = "2026-12-02T04:10:00Z",
+        latest_completed: int = 2000,
+        rate: float = 2.0,
+        finish_at: str = "2026-12-02T04:26:40Z",
+        source: str = "logs/train.log",
+    ) -> dict:
+        return {
+            "kind": kind,
+            "unit": unit,
+            "total": total,
+            "start": {"at": start_at, "completed": start_completed},
+            "latest": {"at": latest_at, "completed": latest_completed},
+            "rate": rate,
+            "finish_at": finish_at,
+            "source": source,
+        }
+
+    def _inject_estimate(self, store: Workspace, task_id: str, estimate: object) -> None:
+        state_file = store.task_file(task_id)
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["run_estimate"] = estimate
+        write_json(state_file, state)
+
+        tasks_file = store.file("task_abstract", "tasks.json")
+        rows = json.loads(tasks_file.read_text(encoding="utf-8"))
+        for row in rows:
+            if row["id"] == task_id:
+                row["run_estimate"] = estimate
+        write_json(tasks_file, rows)
+
+    def test_run_estimate_projection_validation_bounds_patch_guard_and_archive_isolation(self):
+        store = self.install_workspace()
+        train_id = self.create_task(store, session="tr1", title="SFT Qwen3-8B", status="in_progress", next_step="Monitor loss")
+        eval_id = self.create_task(store, session="ev1", title="MMLU-Pro Eval", status="in_progress", next_step="Collect score")
+        dev_id = self.create_task(store, session="dv1", title="Refactor CLI parser", status="in_progress", next_step="Add tests")
+        blocked_id = self.create_task(store, session="bl1", title="Paused training", status="blocked", next_step="Fix OOM")
+        bad_id = self.create_task(store, session="bd1", title="Single point run", status="in_progress", next_step="Wait next log")
+
+        train_est = self._make_run_estimate(
+            kind="training",
+            unit="step",
+            total=4000,
+            start_at="2026-12-02T04:00:00+00:00",
+            start_completed=1000,
+            latest_at="2026-12-02T04:10:00+00:00",
+            latest_completed=2200,
+            rate=2.0,
+            finish_at="2026-12-02T04:25:00+00:00",
+            source="node-test:/private/runs/sft/train.log",
+        )
+        eval_est = self._make_run_estimate(
+            kind="evaluation",
+            unit="sample",
+            total=1200,
+            start_at="2026-12-02T04:05:00+00:00",
+            start_completed=200,
+            latest_at="2026-12-02T04:10:00+00:00",
+            latest_completed=800,
+            rate=2.0,
+            finish_at="2026-12-02T04:13:20+00:00",
+            source="eval/mmlu.jsonl",
+        )
+        train_view = {key: value for key, value in train_est.items() if key != "source"}
+        eval_view = {key: value for key, value in eval_est.items() if key != "source"}
+        invalid_est = {**train_est, "kind": ["training"]}
+
+        self._inject_estimate(store, train_id, train_est)
+        self._inject_estimate(store, eval_id, eval_est)
+        self._inject_estimate(store, blocked_id, train_est)
+        self._inject_estimate(store, bad_id, invalid_est)
+
+        server = self.start_server()
+        token = self.get_token(server)
+
+        # Overview active_runs includes only valid in_progress estimates sorted by finish_at ascending
+        st, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov = json.loads(raw)
+        self.assertEqual(ov["active_runs"]["total"], 2)
+        self.assertFalse(ov["active_runs"]["truncated"])
+        self.assertEqual([item["id"] for item in ov["active_runs"]["items"]], [eval_id, train_id])
+        self.assertEqual(ov["active_runs"]["items"][0]["run_estimate"], eval_view)
+        self.assertEqual(ov["active_runs"]["items"][1]["run_estimate"], train_view)
+
+        # List projection keeps valid estimates only on in_progress rows; omits on ordinary/blocked/invalid rows
+        st, _, raw = self.request(server, "GET", "/api/tasks?status=all")
+        self.assertEqual(st, 200)
+        by_id = {row["id"]: row for row in json.loads(raw)["items"]}
+        self.assertEqual(by_id[train_id]["run_estimate"], train_view)
+        self.assertEqual(by_id[eval_id]["run_estimate"], eval_view)
+        self.assertNotIn("run_estimate", by_id[dev_id])
+        self.assertNotIn("run_estimate", by_id[blocked_id])
+        self.assertNotIn("run_estimate", by_id[bad_id])
+
+        # Detail projection matches the same contract
+        for tid, expected in ((train_id, train_view), (eval_id, eval_view)):
+            st, _, raw = self.request(server, "GET", f"/api/tasks/{tid}")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw)["run_estimate"], expected)
+        for tid in (dev_id, blocked_id, bad_id):
+            st, _, raw = self.request(server, "GET", f"/api/tasks/{tid}")
+            self.assertEqual(st, 200)
+            self.assertNotIn("run_estimate", json.loads(raw))
+
+        # Browser PATCH must reject run_estimate edits
+        st, _, err = self.patch_task(server, train_id, {
+            "revision": 1,
+            "run_estimate": eval_est,
+        }, token=token)
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"], "invalid_payload")
+
+        # Additional invalid shapes are rejected cleanly by validator
+        for broken in (
+            {**train_est, "kind": "unknown"},
+            {**train_est, "unit": "epoch"},
+            {**train_est, "unit": {}},
+            {**train_est, "total": True},
+            {**train_est, "total": 2**53},
+            {**train_est, "latest": {"at": "2026-12-02T04:10:00Z", "completed": 4000}},
+            {**train_est, "rate": 0},
+            {**train_est, "rate": 10**400},
+            {**train_est, "latest": {**train_est["latest"], "completed": 1000}},
+            {**train_est, "latest": {"at": "2026-12-02T04:00:00Z", "completed": 2200}},
+            {**train_est, "finish_at": "2026-12-02T04:10:00Z"},
+            {**train_est, "start": {"at": "2026-12-02T04:00:00", "completed": 1000}},
+            {**train_est, "start": {"at": "2026-12-02T04:00:00+08:00", "completed": 1000}},
+            {**train_est, "extra": 1},
+            {**train_est, "source": "   "},
+            {**train_est, "source": "\ud800"},
+        ):
+            self.assertIsNone(dashboard._validate_run_estimate(broken), repr(broken))
+
+        # End-to-end with Workspace.record_update writing run_estimate + dashboard PATCH preserving/clearing it
+        res = store.hook("codex", {
+            "cwd": str(self.docs),
+            "session_id": "e2e-est",
+            "hook_event_name": "UserPromptSubmit",
+            "turn_id": "turn-e2e-est",
+            "prompt": "Create live run task",
+        })
+        turn_id = re.search(r"workspace_agent\.py record ([0-9a-f]+)", res["hookSpecificOutput"]["additionalContext"]).group(1)
+        self.assertEqual(store.record_update(turn_id, {
+            "new_task": {"title": "Live recorded eval", "goal": "Evaluate checkpoint", "acceptance": "Score saved", "aliases": []},
+            "status": "in_progress",
+            "summary": "Running eval batches.",
+            "next": "Wait for eval completion",
+            "evidence": ["docs/proof.txt"],
+            "run_estimate": {
+                "kind": "evaluation",
+                "unit": "batch",
+                "total": 100,
+                "start": {"at": "2026-12-02T04:00:00Z", "completed": 10},
+                "latest": {"at": "2026-12-02T04:05:00Z", "completed": 40},
+                "source": "eval/run.log",
+            },
+        }, self.root), "applied")
+        rows_now = json.loads(store.file("task_abstract", "tasks.json").read_text(encoding="utf-8"))
+        live_id = next(r["id"] for r in rows_now if r["title"] == "Live recorded eval")
+        st, _, raw = self.request(server, "GET", f"/api/tasks/{live_id}")
+        self.assertEqual(st, 200)
+        live_detail = json.loads(raw)
+        self.assertEqual(live_detail["run_estimate"]["kind"], "evaluation")
+        self.assertEqual(live_detail["run_estimate"]["unit"], "batch")
+        # Editing next on in_progress preserves run_estimate
+        st, _, patched = self.patch_task(server, live_id, {"revision": 1, "next": "Check final metrics"}, token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(patched["task"]["run_estimate"]["kind"], "evaluation")
+        # Changing status away from in_progress clears run_estimate
+        st, _, stopped = self.patch_task(server, live_id, {"revision": 2, "status": "blocked", "next": "GPU reset"}, token=token)
+        self.assertEqual(st, 200)
+        self.assertNotIn("run_estimate", stopped["task"])
+
+        # Bounded active_runs in overview when > MAX_OVERVIEW_ACTIVE_RUNS
+        tasks_file = store.file("task_abstract", "tasks.json")
+        rows = json.loads(tasks_file.read_text(encoding="utf-8"))
+        for idx in range(dashboard.MAX_OVERVIEW_ACTIVE_RUNS + 3):
+            rows.append({
+                "id": f"T-A0000000{idx:04X}",
+                "title": f"Extra run {idx}",
+                "aliases": [],
+                "status": "in_progress",
+                "summary": "Running",
+                "next": "Wait",
+                "run_estimate": self._make_run_estimate(
+                    finish_at=f"2026-12-02T05:{idx:02d}:00Z",
+                    source=f"logs/run-{idx}.log",
+                ),
+            })
+        write_json(tasks_file, rows)
+        st, _, raw = self.request(server, "GET", "/api/overview")
+        self.assertEqual(st, 200)
+        ov_many = json.loads(raw)
+        self.assertEqual(ov_many["active_runs"]["total"], dashboard.MAX_OVERVIEW_ACTIVE_RUNS + 5)
+        self.assertTrue(ov_many["active_runs"]["truncated"])
+        self.assertEqual(len(ov_many["active_runs"]["items"]), dashboard.MAX_OVERVIEW_ACTIVE_RUNS)
+
+        # Archive snapshots must never project run_estimate (list or detail)
+        self.control("uninstall", "--archive-data")
+        archive_dir = next((self.root / ".workspace-agent-archives").iterdir())
+        st, _, raw = self.request(server, "GET", f"/api/archives/{archive_dir.name}/tasks")
+        self.assertEqual(st, 200)
+        ar_items = json.loads(raw)["items"]
+        self.assertTrue(all("run_estimate" not in row for row in ar_items))
+        st, _, raw = self.request(server, "GET", f"/api/archives/{archive_dir.name}/tasks/{train_id}")
+        self.assertEqual(st, 200)
+        self.assertNotIn("run_estimate", json.loads(raw))
+
 
 if __name__ == "__main__":
     unittest.main()

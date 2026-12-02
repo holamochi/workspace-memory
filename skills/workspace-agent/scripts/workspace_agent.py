@@ -3,7 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from heapq import nlargest
 import json
@@ -23,6 +23,8 @@ from install_workspace import InstallError, has_registration, invalid_constant, 
 
 
 STATES = ("todo", "in_progress", "waiting", "blocked", "done")
+RUN_ESTIMATE_KINDS = ("training", "evaluation")
+RUN_ESTIMATE_UNITS = ("step", "sample", "batch")
 MAX_CONTEXT_BYTES = 3000
 MAX_TASK_CHOICES = 3
 MAX_CANDIDATES = 8
@@ -35,7 +37,10 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 TURN_REFERENCE = re.compile(r"(?:[0-9a-f]{24}|[0-9a-f]{32})\Z")
 TASK_REFERENCE = re.compile(r"t-[a-z0-9]{12}\Z")
 REPLY_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)", re.MULTILINE)
-UPDATE_FIELDS = {"task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory"}
+UPDATE_FIELDS = {
+    "task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory",
+    "run_estimate",
+}
 T3_SENDER = re.compile(r'\A\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]\r?\n\r?\n')
 CONTINUE = re.compile(r"^(?:(?:请(?:帮我)?\s*)?(?:继续|接手|接着)|(?:please\s+)?(?:continue|resume|take over)\b)\s*[:：]?\s*", re.I)
 PAUSE_CONTINUATION = re.compile(
@@ -67,6 +72,7 @@ WRITE_GUIDANCE = (
     "Optional paths and memory are arrays. Path entries accept path, purpose and host for absolute SSH paths. "
     "Memory entries accept title, content, aliases, evidence and supersedes for a correction. If task ownership "
     "is unclear, submit only the memory array with a searchable title and the verified result, source and next step. "
+    "When starting or checking training/evaluation, verify log progress and follow run_estimate in the skill. "
     "The final answer covers only the requested work and its verification. Record silently; keep any writeback "
     "acknowledgment, filing decision or payload in tool activity. "
     "Omit secrets and skip recording for examples and read-only answers."
@@ -171,6 +177,51 @@ def fields(value, allowed, label):
     if not isinstance(value, dict) or value.keys() - set(allowed):
         raise ValueError(f"Invalid {label} fields")
     return value
+
+
+def estimate_sample(value):
+    sample = fields(value, ("at", "completed"), "run_estimate sample")
+    completed = sample.get("completed")
+    if type(completed) is not int:
+        raise ValueError("run_estimate sample completed must be an integer")
+    stamp = text_field(sample.get("at"), "run_estimate sample at", 40, True)
+    if stamp.endswith("Z"):
+        stamp = stamp[:-1] + "+00:00"
+    try:
+        at = datetime.fromisoformat(stamp)
+        if at.utcoffset() is not None:
+            return at.astimezone(timezone.utc), completed
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError("run_estimate sample at must be an ISO 8601 timestamp with a time zone")
+
+
+def normalize_run_estimate(value):
+    estimate = fields(value, ("kind", "unit", "total", "start", "latest", "source"), "run_estimate")
+    kind, unit, total = (estimate.get(key) for key in ("kind", "unit", "total"))
+    if kind not in RUN_ESTIMATE_KINDS or unit not in RUN_ESTIMATE_UNITS:
+        raise ValueError("run_estimate requires a training or evaluation run and a step, sample, or batch unit")
+    if type(total) is not int or not 0 < total < 2**53:
+        raise ValueError("run_estimate total must be a positive safe integer")
+    start_at, start_completed = estimate_sample(estimate.get("start"))
+    latest_at, latest_completed = estimate_sample(estimate.get("latest"))
+    if not 0 <= start_completed < latest_completed < total or latest_at <= start_at:
+        raise ValueError("run_estimate requires advancing times and progress below the total")
+    source = text_field(estimate.get("source"), "run_estimate source", 250, True)
+    elapsed = (latest_at - start_at).total_seconds()
+    progress = latest_completed - start_completed
+    try:
+        rate = progress / elapsed
+        remaining = timedelta(seconds=(total - latest_completed) * elapsed / progress)
+        finish = latest_at + max(remaining, datetime.resolution)
+    except OverflowError as error:
+        raise ValueError("run_estimate exceeds the supported time or progress range") from error
+    return {
+        "kind": kind, "unit": unit, "total": total,
+        "start": {"at": start_at.isoformat(), "completed": start_completed},
+        "latest": {"at": latest_at.isoformat(), "completed": latest_completed},
+        "rate": rate, "finish_at": finish.isoformat(), "source": source,
+    }
 
 
 def reply_fences(reply):
@@ -527,12 +578,15 @@ class Workspace:
                 "verification": clip(detail["verification"], 150),
                 "evidence": [clip(value, 85) for value in detail["evidence"][-3:]],
             }
+            if detail["status"] == "in_progress" and detail.get("run_estimate"):
+                estimate = detail["run_estimate"]
+                brief["run_estimate"] = {key: estimate[key] for key in ("kind", "unit", "total", "latest", "finish_at")}
             task_segment = "Current task " + json_text(brief)
             task_budget = remaining - memory_labels - memory_reserve - 1
-            for optional in ("goal", "acceptance", "verification", "evidence"):
+            for optional in ("run_estimate", "goal", "acceptance", "verification", "evidence"):
                 if len(task_segment.encode("utf-8")) <= task_budget:
                     break
-                del brief[optional]
+                brief.pop(optional, None)
                 task_segment = "Current task " + json_text(brief)
             if len(task_segment.encode("utf-8")) > task_budget:
                 brief["title"] = json_excerpt(brief["title"], 100)
@@ -683,6 +737,13 @@ class Workspace:
             if state["revision"] != turn["base_revision"]:
                 return "conflict"
 
+        if delta.get("run_estimate") is not None:
+            if status != "in_progress":
+                raise ValueError("run_estimate requires an in-progress task")
+            state["run_estimate"] = normalize_run_estimate(delta["run_estimate"])
+        elif status != "in_progress" or "run_estimate" in delta:
+            state.pop("run_estimate", None)
+
         paths = self.normalize_paths(delta.get("paths", []), evidence)
         memory = self.normalize_memory(delta.get("memory", []), turn, task_id, evidence)
         revision = state["revision"] + 1
@@ -707,6 +768,8 @@ class Workspace:
             state = read_json(self.file(*path.relative_to(self.agent).parts))
             brief = {key: state[key] for key in ("id", "title", "status", "aliases", "next", "revision")}
             brief.update(summary=state["recent"][-1]["summary"], path=path.relative_to(self.root).as_posix())
+            if state["status"] == "in_progress" and state.get("run_estimate"):
+                brief["run_estimate"] = state["run_estimate"]
             tasks.append(brief)
             status[state["status"]].append({key: brief[key] for key in ("id", "title", "next", "revision")})
             for file in sorted(path.parent.glob("sessions/*/*.json")):
