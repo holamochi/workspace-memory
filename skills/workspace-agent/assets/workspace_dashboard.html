@@ -34,11 +34,6 @@
       --board-muted: #51675e;
       --board-track: #d4e2d9;
 
-      --clock-face-top: #fbfdf9;
-      --clock-face-bottom: #e0ebe3;
-      --clock-edge: #b8cbbf;
-      --clock-hinge: #9db5a7;
-
       /* Signal accents */
       --run-train: #378679;
       --run-train-ink: #245c51;
@@ -878,16 +873,13 @@
     .eta-clock {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
-      font-size: 21px;
+      font-size: 20px;
       font-weight: 700;
       letter-spacing: 0.02em;
       line-height: 1.15;
       color: var(--board-ink);
-      display: inline-flex;
-      align-items: center;
-      gap: 0.08em;
-      white-space: pre;
-      vertical-align: middle;
+      display: inline;
+      white-space: nowrap;
     }
 
     .eta-clock.compact {
@@ -897,75 +889,27 @@
       color: var(--ink);
     }
 
-    .eta-digit {
-      position: relative;
-      flex: 0 0 0.82em;
-      width: 0.82em;
-      height: 1.28em;
-      perspective: 5em;
-      border-radius: 0.16em;
-      box-shadow: 0 0 0 1px var(--clock-edge), 0 2px 3px rgba(32, 62, 52, 0.10);
-      color: transparent;
+    .eta-char {
+      display: inline-block;
+      will-change: opacity, transform;
     }
 
-    .eta-digit::after {
-      position: absolute;
-      inset: 50% 0 auto;
-      height: 1px;
-      background: var(--clock-hinge);
-      z-index: 3;
-      pointer-events: none;
-      content: "";
+    .eta-char.tick-a {
+      animation: digitTickA 170ms ease-out;
     }
 
-    .eta-half {
-      position: absolute;
-      inset-inline: 0;
-      height: 50%;
-      overflow: hidden;
-      backface-visibility: hidden;
-      color: var(--board-ink);
+    .eta-char.tick-b {
+      animation: digitTickB 170ms ease-out;
     }
 
-    .eta-half::before {
-      position: absolute;
-      inset-inline: 0;
-      display: grid;
-      place-items: center;
-      height: 200%;
-      content: attr(data-value);
+    @keyframes digitTickA {
+      0% { opacity: 0.42; transform: translateY(-1px); }
+      100% { opacity: 1; transform: translateY(0); }
     }
 
-    .eta-half.upper {
-      top: 0;
-      border-radius: 0.16em 0.16em 0 0;
-      background: var(--clock-face-top);
-      transform-origin: center bottom;
-    }
-
-    .eta-half.upper::before { top: 0; }
-
-    .eta-half.lower {
-      bottom: 0;
-      border-radius: 0 0 0.16em 0.16em;
-      background: var(--clock-face-bottom);
-      transform-origin: center top;
-    }
-
-    .eta-half.lower::before { bottom: 0; }
-
-    .eta-half.flap { z-index: 2; }
-    .eta-half.upper.flap { animation: flapFold 150ms ease-in both; }
-    .eta-half.lower.flap { animation: flapUnfold 180ms 145ms ease-out both; }
-
-    @keyframes flapFold {
-      from { transform: rotateX(0); }
-      to { transform: rotateX(-90deg); }
-    }
-
-    @keyframes flapUnfold {
-      from { transform: rotateX(90deg); }
-      to { transform: rotateX(0); }
+    @keyframes digitTickB {
+      0% { opacity: 0.42; transform: translateY(-1px); }
+      100% { opacity: 1; transform: translateY(0); }
     }
 
     .eta-expired-badge {
@@ -1942,7 +1886,8 @@
 
       .run-live-dot,
       .run-inline-dot,
-      .eta-half.flap,
+      .eta-char.tick-a,
+      .eta-char.tick-b,
       .detail-pane[open],
       .detail-pane[open]::backdrop {
         animation: none !important;
@@ -2368,46 +2313,6 @@
         return [...countdownPools.board, ...countdownPools.list, ...countdownPools.detail];
       }
 
-      function clockHalf(part, value) {
-        const half = el("span", `eta-half ${part}`);
-        half.setAttribute("aria-hidden", "true");
-        half.dataset.value = value;
-        return half;
-      }
-
-      function clockCharacter(value) {
-        const character = el("span", "eta-char", value);
-        if (/^\d$/.test(value)) {
-          character.classList.add("eta-digit");
-          character.append(clockHalf("upper", value), clockHalf("lower", value));
-        }
-        return character;
-      }
-
-      function updateClockCharacter(character, previous, value, animate) {
-        character.firstChild.nodeValue = value;
-        const [upper, lower, previousFold, previousUnfold] = character.children;
-        if (!upper) return;
-        previousFold?.remove();
-        previousUnfold?.remove();
-        upper.dataset.value = value;
-        lower.dataset.value = value;
-        if (!animate) return;
-
-        const fold = clockHalf("upper flap", previous);
-        const unfold = clockHalf("lower flap", value);
-        lower.dataset.value = previous;
-        const settle = () => {
-          if (unfold.parentNode !== character) return;
-          lower.dataset.value = value;
-          fold.remove();
-          unfold.remove();
-        };
-        unfold.addEventListener("animationend", settle, { once: true });
-        unfold.addEventListener("animationcancel", settle, { once: true });
-        character.append(fold, unfold);
-      }
-
       function applyCountdownBinding(binding, nowMs, animate) {
         const remainingMs = binding.finishMs - nowMs;
         if (remainingMs <= 0) {
@@ -2448,7 +2353,9 @@
           const clock = el("span", binding.clockClass);
           clock.setAttribute("role", "timer");
           clock.setAttribute("aria-live", "off");
-          clock.append(...Array.from(nextText, clockCharacter));
+          for (let i = 0; i < nextText.length; i++) {
+            clock.appendChild(el("span", "eta-char", nextText[i]));
+          }
           binding.readoutEl.appendChild(clock);
           binding.charNodes = Array.from(clock.children);
           binding.prevText = nextText;
@@ -2458,7 +2365,17 @@
         const allowTickAnim = animate && !isReducedMotion();
         for (let i = 0; i < nextText.length; i++) {
           if (nextText[i] !== binding.prevText[i]) {
-            updateClockCharacter(binding.charNodes[i], binding.prevText[i], nextText[i], allowTickAnim);
+            const ch = binding.charNodes[i];
+            if (ch) {
+              ch.textContent = nextText[i];
+              if (allowTickAnim) {
+                const useA = !ch.classList.contains("tick-a");
+                ch.classList.remove("tick-a", "tick-b");
+                ch.classList.add(useA ? "tick-a" : "tick-b");
+              } else {
+                ch.classList.remove("tick-a", "tick-b");
+              }
+            }
           }
         }
         binding.prevText = nextText;
