@@ -19,7 +19,7 @@ import uuid
 if __name__ == "__main__":
     sys.dont_write_bytecode = True  # The installed runtime directory is part of the managed archive.
 
-from install_workspace import InstallError, has_registration, state_directory
+from install_workspace import InstallError, has_registration, invalid_constant, state_directory, unique_object
 
 
 STATES = ("todo", "in_progress", "waiting", "blocked", "done")
@@ -32,6 +32,7 @@ MAX_MEMORY_PREVIEW_BYTES = 540
 PREFERRED_MEMORY_PREVIEW_BYTES = 320
 MAX_UPDATE_BYTES = 14000
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+TURN_REFERENCE = re.compile(r"(?:[0-9a-f]{24}|[0-9a-f]{32})\Z")
 TASK_REFERENCE = re.compile(r"t-[a-z0-9]{12}\Z")
 REPLY_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)", re.MULTILINE)
 UPDATE_FIELDS = {"task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory"}
@@ -52,20 +53,23 @@ STATUS_CHANGE = re.compile(
     r"(?:done|todo|waiting|blocked|in_progress|已?完成|已?阻塞|待办|等待(?:中)?|进行中)"
     r"(?:状态)?\s*[。.!！?？]*\s*$", re.I,
 )
-GUIDANCE = (
-    "Workspace Agent: use the records below as project evidence. After meaningful work, "
-    "end the final reply with one task update as a JSON object. You can use a `json` fence. "
-    '{"task_id":"T-…","status":"in_progress|waiting|blocked|done|todo",'
-    '"summary":"what changed","next":"next action","evidence":["relative/path"],'
-    '"verification":"actual check or source"}. '
-    'For new work with no matching task, replace task_id with '
-    '"new_task":{"title":"…","goal":"…","acceptance":"…","aliases":["…"]}. '
-    'Optionally add "paths":[{"path":"relative/path","purpose":"…"}] '
-    '(SSH uses "host":"alias" and an absolute path), and '
-    '"memory":[{"title":"…","content":"reusable project lesson","aliases":["…"],'
-    '"supersedes":"M-…"}] (supersedes only for a correction). '
-    "Include durable lessons when learned. Keep secrets and private data out. "
-    "The hook saves the update. Omit it when giving examples or answering without a durable change."
+REPLY_GUIDANCE = (
+    "Workspace Agent (internal): Keep record IDs and checkpoint codes in lookup tools. Describe user-facing "
+    "options by purpose and confirmed differences. Base version comparisons on evidence. "
+    "Ask only about decisions that affect the requested work. Handle where to file the record yourself."
+)
+WRITE_GUIDANCE = (
+    "After meaningful, verified progress, call `python3 .workspace-agent/workspace_agent.py record {turn}` "
+    "from the project root before replying. Pass one JSON object on stdin (e.g. a quoted heredoc). "
+    "Use task_id only if the bound task matches the actual work, or new_task (title, goal, optional acceptance "
+    "and aliases) for distinct new work. "
+    "Set status (todo|in_progress|waiting|blocked|done), summary, next, evidence (relative paths) and verification. "
+    "Optional paths and memory are arrays. Path entries accept path, purpose and host for absolute SSH paths. "
+    "Memory entries accept title, content, aliases, evidence and supersedes for a correction. If task ownership "
+    "is unclear, submit only the memory array with a searchable title and the verified result, source and next step. "
+    "The final answer covers only the requested work and its verification. Record silently; keep any writeback "
+    "acknowledgment, filing decision or payload in tool activity. "
+    "Omit secrets and skip recording for examples and read-only answers."
 )
 
 
@@ -266,23 +270,24 @@ def selected_task(row):
 
 def task_choice_context(match):
     instructions = {
-        "unknown_id": "Workspace Agent: no task matches that ID. Ask for the correct task ID.",
-        "needs_choice": "Workspace Agent: ask the user to choose a single task ID before writing an update.",
-        "to_verify": "Workspace Agent: this item is pending verification. Check its evidence before promoting it to a task.",
+        "unknown_id": "The task reference was not found.",
+        "needs_choice": "Task association is uncertain. Treat the candidates as search leads.",
+        "to_verify": "This historic item still needs evidence before it can be treated as a verified task.",
     }
     choices = []
     for row in match.choices:
-        choice = {"title": json_excerpt(row["title"], 160), "status": row["status"]}
+        choice = {"title": json_excerpt(row["title"], 130), "status": row["status"]}
         if "id" in row:
             choice["id"] = row["id"]
+        if row.get("summary"):
+            choice["summary"] = json_excerpt(row["summary"], 120)
         if row.get("next"):
-            choice["next"] = json_excerpt(row["next"], 145)
+            choice["next"] = json_excerpt(row["next"], 85)
         choices.append(choice)
     context = instructions[match.reason]
     if choices:
         context += "\nTask candidates " + json_text(choices)
     return {
-        "task_id": None, "revision": None, "memory_ids": [], "path_ids": [],
         "context": context, "task_resolution": match.reason, "task_candidates": choices,
     }
 
@@ -423,14 +428,12 @@ class Workspace:
             for _, row in sorted(scored, key=lambda pair: (-pair[0], pair[1]["id"]))[:MAX_CANDIDATES]
         ]
 
-    def context(self, query, previous=None, picks=None, guidance=False):
+    def context(self, query, previous=None, picks=None):
         query = prompt_text(query)
         match = self.match_task(query, previous)
-        if match.reason:
-            return task_choice_context(match)
         task = match.task
         candidates = self.shortlist(query, task["id"] if task else None)
-        return self.render_context(task, candidates, picks, guidance)
+        return self.render_context(match, candidates, picks)
 
     def selection_file(self, query, task_id, session_key):
         if session_key is not None:
@@ -441,13 +444,14 @@ class Workspace:
             return None
         return self.file("_runtime", "selections", f"{digest(*scope, query)}.json")
 
-    def prompt_context(self, query, last_task, session_key):
+    def prompt_context(self, query, last_task, session_key, turn_id):
         match = self.match_task(query, last_task)
-        if match.reason:
-            return {**task_choice_context(match), "selection": "local"}, []
         task = match.task
         task_id = task["id"] if task else None
         candidates = self.shortlist(query, task_id)
+        guidance = WRITE_GUIDANCE.format(turn=turn_id)
+        if match.reason:
+            return {**self.render_context(match, candidates, None, guidance), "selection": "local"}, []
         signature = selection_signature(task_id, candidates)
         considered = []
         picks = None
@@ -473,18 +477,22 @@ class Workspace:
                 source = "ranker"
             elif considered:
                 source = "reselected"
-        matched = self.render_context(task, candidates, picks, guidance=True)
+        matched = self.render_context(match, candidates, picks, guidance)
         return {**matched, "selection": source}, considered
 
     def read_memory_preview(self, path):
         with path.open("rb") as handle:
             return handle.read(MAX_MEMORY_CONTENT_BYTES)
 
-    def render_context(self, task, candidates, picks, guidance):
+    def render_context(self, match, candidates, picks, guidance=""):
+        task = match.task
         task_id = task["id"] if task else None
         candidate_ids = [row["id"] for row in candidates]
         if picks is None:
             linked = [row["id"] for row in candidates if row["task_id"] == task_id and task_id]
+            project = [row["id"] for row in candidates if row["task_id"] is None]
+            if linked and project:
+                linked = [linked[0], project[0]]
             picks = (linked or candidate_ids)[:MAX_MEMORIES]
         validate_picks(picks, candidate_ids)
 
@@ -492,12 +500,14 @@ class Workspace:
         for memory_id in picks:
             record = self.read_context_json(self.file("memory_index", f"{memory_id}.json"), dict)
             source = ", ".join(clip(path, 60) for path in record["evidence"][:2])
-            label = f"Memory {memory_id} ({record['source_event']}, {source or 'see task log'}): "
+            scope = "Project note" if record["task_id"] is None else "Memory"
+            label = f"{scope} {memory_id} ({record['source_event']}, {source or 'journal'}): "
             content = self.read_memory_preview(self.file("memory", f"{memory_id}.md")).decode("utf-8", errors="ignore").strip()
             capacity = min(len(content.encode("utf-8")), MAX_MEMORY_PREVIEW_BYTES)
             memories.append((memory_id, label, content, capacity))
 
-        parts = [GUIDANCE] if guidance else []
+        choice = task_choice_context(match) if match.reason else {}
+        parts = [part for part in (REPLY_GUIDANCE if guidance or choice else "", guidance, choice.pop("context", "")) if part]
         # Count one newline per section and give back the last newline, which join omits.
         remaining = MAX_CONTEXT_BYTES + 1 - sum(len(part.encode("utf-8")) + 1 for part in parts)
         memory_labels = sum(len(label.encode("utf-8")) + 1 for _, label, _, _ in memories)
@@ -562,6 +572,7 @@ class Workspace:
             remaining -= len(preview.encode("utf-8"))
 
         return {
+            **choice,
             "task_id": task_id, "revision": revision, "memory_ids": memory_ids, "path_ids": path_ids,
             "context": "\n".join([*parts, *path_segments]),
         }
@@ -628,8 +639,16 @@ class Workspace:
         return self.prepare_delta(turn, delta) if delta is not None else None
 
     def prepare_delta(self, turn, delta):
+        fields(delta, UPDATE_FIELDS, "update")
+        attribution = {key: turn[key] for key in ("id", "client", "session_id", "session_key")}
+        if delta.keys() == {"memory"}:
+            memory = self.normalize_memory(delta["memory"], turn, None, [])
+            if not memory:
+                return None
+            return {**attribution, "at": now(), "task_id": None, "paths": [], "memory": memory}
+
         if (turn.get("prompt_snapshot") or {}).get("task_resolution"):
-            raise ValueError("Resolve the task selection before writing an update")
+            raise ValueError("Resolve the task selection before changing task state, or save a project note")
         if ("task_id" in delta) == ("new_task" in delta):
             raise ValueError("Specify task_id or new_task")
         status = delta.get("status")
@@ -675,7 +694,7 @@ class Workspace:
             path_ids=recent_items(state["path_ids"], (entry["id"] for entry in paths), 12),
         )
         return {
-            **{key: turn[key] for key in ("id", "client", "session_id", "session_key")},
+            **attribution,
             "at": now(), "task_id": task_id, "revision": revision, "summary": summary,
             "evidence": evidence, "verification": verification,
             "paths": paths, "memory": memory, "state": state,
@@ -699,13 +718,15 @@ class Workspace:
                     "task_id": state["id"], "summary": record["summary"], "revision": record["revision"],
                     "path": file.relative_to(self.root).as_posix(),
                 })
+        write_json(self.file("task_abstract", "tasks.json"), tasks)
+        write_json(self.file("task_abstract", "sessions.json"), sessions)
+        write_json(self.file("history-todo", "status.json"), status)
+
+    def project_memory(self):
         memory = [
             read_json(self.file("memory_index", path.name))
             for path in sorted(self.file("memory_index").glob("M-*.json"))
         ]
-        write_json(self.file("task_abstract", "tasks.json"), tasks)
-        write_json(self.file("task_abstract", "sessions.json"), sessions)
-        write_json(self.file("history-todo", "status.json"), status)
         write_json(self.file("memory_index", "index.json"), memory)
 
     def materialize(self, record):
@@ -731,6 +752,8 @@ class Workspace:
                 write_json(target, old)
             atomic_text(self.file("memory", f"{memory['id']}.md"), memory["content"] + "\n")
             write_json(self.file("memory_index", f"{memory['id']}.json"), metadata)
+        if task_id is None:
+            return
         session_record = {key: value for key, value in record.items() if key != "state"}
         write_json(
             self.file("task", task_id, "sessions", record["session_key"], f"{record['revision']:08d}.json"),
@@ -751,28 +774,68 @@ class Workspace:
             if sequence != last + 1:
                 raise ValueError("Workspace journal sequence gap")
             record = read_json(self.file("_journal", file.name))
-            self.materialize(record)
-            self.project_views()
-            write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
+            self.publish_update(record, sequence)
             last = sequence
 
     def commit_update(self, record):
         sequence = self.checkpoint() + 1
         write_json(self.file("_journal", f"{sequence:016d}-{record['id']}.json"), record)
+        self.publish_update(record, sequence)
+
+    def publish_update(self, record, sequence):
         self.materialize(record)
-        self.project_views()
+        if record["task_id"] is not None:
+            self.project_views()
+        self.project_memory()
         write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
 
+    def recorded_update(self, turn_id):
+        previous = next(self.file("_journal").glob(f"*-{turn_id}.json"), None)
+        return read_json(self.file("_journal", previous.name)) if previous else None
+
     def save_update(self, turn, reply):
-        journal = self.file("_journal")
-        previous = next(journal.glob(f"*-{turn['id']}.json"), None)
+        previous = self.recorded_update(turn["id"])
         if previous is not None:
-            return "replayed", read_json(self.file("_journal", previous.name))["task_id"]
+            return "replayed", previous["task_id"]
         record = self.prepare_update(turn, reply)
         if record is None or record == "conflict":
             return (record or "no_change"), turn["task_id"]
         self.commit_update(record)
         return "applied", record["task_id"]
+
+    def finish_turn(self, turn_path, turn, session_path, previous, outcome, task_id):
+        turn.update(stage=outcome, task_id=task_id)
+        write_json(turn_path, turn)
+        if previous.get("id") == turn["id"]:
+            last_task = previous.get("last_task_id", previous.get("task_id"))
+            write_json(session_path, session_state(turn, last_task))
+
+    def record_update(self, turn_id, delta, cwd):
+        if not TURN_REFERENCE.fullmatch(turn_id) or not self.owns_cwd(cwd.resolve()):
+            raise ValueError("Use the current project's recording command")
+        with self.lock():
+            turn_path = self.file("_runtime", "turns", f"{turn_id}.json")
+            if not turn_path.is_file():
+                raise ValueError("Recording turn was not found in this workspace")
+            turn = read_json(turn_path)
+            manifest = read_json(self.root / ".workspace-agent/install.json")
+            if (turn.get("writeback") != "tool" or manifest["workspace_id"] != self.workspace_id
+                    or turn["client"] not in manifest["clients"]):
+                raise ValueError("Recording is not enabled for this turn")
+            session_path = self.file("_runtime", "sessions", f"{turn['session_key']}.json")
+            previous = read_json(session_path) if session_path.is_file() else {}
+            written = self.recorded_update(turn_id)
+            if written is not None:
+                self.finish_turn(turn_path, turn, session_path, previous, "applied", written["task_id"])
+                return "replayed"
+            if turn["stage"] != "submitted" or previous.get("id") != turn_id:
+                raise ValueError("Recording turn is no longer current")
+            record = self.prepare_delta(turn, delta)
+            if record is None or record == "conflict":
+                return record or "no_change"
+            self.commit_update(record)
+            self.finish_turn(turn_path, turn, session_path, previous, "applied", record["task_id"])
+            return "applied"
 
     def hook(self, client, payload):
         cwd = Path(payload["cwd"]).resolve()
@@ -812,11 +875,11 @@ class Workspace:
                     publish = (snapshot is not None and turn["stage"] == "submitted"
                                and previous.get("id") == turn["previous_turn_id"])
                 else:
-                    snapshot, considered = self.prompt_context(prompt_text(raw_query), last_task, session_key)
+                    snapshot, considered = self.prompt_context(prompt_text(raw_query), last_task, session_key, turn_id)
                     turn = {
                         "id": turn_id, "client": client, "session_key": session_key, "session_id": session_id,
                         "task_id": snapshot["task_id"], "base_revision": snapshot["revision"],
-                        "stage": "submitted", "at": now(), "previous_turn_id": previous.get("id"),
+                        "stage": "submitted", "writeback": "tool", "at": now(), "previous_turn_id": previous.get("id"),
                         "prompt_snapshot": snapshot,
                     }
                     write_json(turn_path, turn)
@@ -840,21 +903,27 @@ class Workspace:
                 if active:
                     turn_path = self.file("_runtime", "turns", f"{active['id']}.json")
                     turn = read_json(turn_path)
-                    if turn["stage"] == "submitted":
-                        outcome, task_id = "interrupted", turn["task_id"]
-                        if event == "Stop":
+                    outcome = turn["stage"]
+                    if outcome == "submitted":
+                        outcome = "no_change" if event == "Stop" else "interrupted"
+                        task_id = turn["task_id"]
+                        private = turn.get("writeback") == "tool"
+                        if private and native_turn:
+                            written = self.recorded_update(turn["id"])
+                            if written is not None:
+                                outcome, task_id = "applied", written["task_id"]
+                        elif not private and event == "Stop":
                             try:
                                 outcome, task_id = self.save_update(turn, payload.get("last_assistant_message") or "")
                             except ValueError as exc:
                                 outcome = "rejected"
                                 detail["error"] = str(exc)
-                        turn.update(stage=outcome, task_id=task_id)
-                        write_json(turn_path, turn)
-                        if previous.get("id") == turn["id"]:
-                            write_json(session_path, session_state(turn, last_task))
-                    else:
+                        # A delayed Stop without a native ID can point at a later tool-recording turn.
+                        if native_turn or not private:
+                            self.finish_turn(turn_path, turn, session_path, previous, outcome, task_id)
+                    elif turn.get("writeback") != "tool":
                         detail["duplicate"] = True
-                    detail["outcome"] = turn["stage"]
+                    detail["outcome"] = outcome
                 else:
                     detail["outcome"] = "missing_submit"
             else:
@@ -919,6 +988,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     event = commands.add_parser("hook")
     event.add_argument("client", choices=("codex", "claude"))
+    record = commands.add_parser("record", help="Save a structured update for a submitted turn from stdin")
+    record.add_argument("turn_id")
     for name in ("candidates", "context", "prepare-selection"):
         query = commands.add_parser(name)
         query.add_argument("query")
@@ -931,6 +1002,12 @@ def main():
         workspace = Workspace(args.workspace or locate_workspace(Path.cwd()))
         if args.command == "hook":
             response = workspace.hook(args.client, json.load(sys.stdin))
+        elif args.command == "record":
+            raw = sys.stdin.buffer.read(MAX_UPDATE_BYTES + 1)
+            if len(raw) > MAX_UPDATE_BYTES:
+                raise ValueError(f"Update must fit in {MAX_UPDATE_BYTES} UTF-8 bytes")
+            delta = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+            response = {"outcome": workspace.record_update(args.turn_id, delta, Path.cwd())}
         else:
             if bool(args.client) != bool(args.session_id):
                 parser.error("--client and --session-id must be provided together")
@@ -945,23 +1022,21 @@ def main():
                 match = workspace.match_task(query, last_task)
                 task = match.task
                 task_id = task["id"] if task else None
-                candidates = workspace.shortlist(query, task_id) if not match.reason else []
+                candidates = workspace.shortlist(query, task_id)
                 if args.command == "candidates":
                     response = candidates
-                elif match.reason:
-                    if args.command == "prepare-selection":
-                        raise ValueError("Resolve the task selection before preparing memories")
-                    response = task_choice_context(match)
                 else:
                     if args.command == "prepare-selection":
+                        if match.reason:
+                            raise ValueError("Resolve the task selection before preparing memories")
                         path = workspace.selection_file(query, task_id, session_key)
                         if path is None:
                             raise ValueError("Select a specific task or provide --client and --session-id")
-                    response = workspace.render_context(task, candidates, args.picks, guidance=False)
+                    response = workspace.render_context(match, candidates, args.picks)
                     if args.command == "prepare-selection":
                         write_json(path, {"signature": selection_signature(task_id, candidates), "picks": args.picks})
         print(json.dumps(response, ensure_ascii=False))
-    except (InstallError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (InstallError, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         if args.command != "hook":
             parser.exit(1, f"Workspace Agent: {exc}\n")
         print(json.dumps({"systemMessage": f"Workspace Agent could not process the hook: {type(exc).__name__}"}))

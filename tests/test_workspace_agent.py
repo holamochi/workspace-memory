@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -53,11 +54,23 @@ class WorkspaceTests(unittest.TestCase):
             "cwd": str(self.docs), "session_id": session, "hook_event_name": event, **payload,
         })
 
-    def submit(self, client, session, query, turn=None):
-        return self.hook(client, "UserPromptSubmit", session, turn, prompt=query)["hookSpecificOutput"]["additionalContext"]
+    def submit(self, client, session, query, turn=None, *, legacy=True):
+        context = self.hook(client, "UserPromptSubmit", session, turn, prompt=query)["hookSpecificOutput"]["additionalContext"]
+        if legacy:
+            # Existing Stop fixtures represent turns submitted before the recording tool was installed.
+            reference = re.search(r"workspace_agent\.py record ([0-9a-f]+)", context).group(1)
+            path = self.store.file("_runtime", "turns", f"{reference}.json")
+            snapshot = json.loads(path.read_bytes())
+            snapshot.pop("writeback", None)
+            write_json(path, snapshot)
+        return context
 
     def finish(self, client, session, delta, turn=None):
         return self.hook(client, "Stop", session, turn, last_assistant_message=block(delta))
+
+    def recording_command(self, context):
+        turn_id = re.search(r"workspace_agent\.py record ([0-9a-f]+)", context).group(1)
+        return turn_id, [sys.executable, str(self.root / ".workspace-agent/workspace_agent.py"), "record", turn_id]
 
     def control(self, *args, check=True):
         return subprocess.run(
@@ -180,6 +193,87 @@ class WorkspaceTests(unittest.TestCase):
                 response = self.hook("claude", "Stop", session, last_assistant_message=block(update, "json"))
                 self.assertIn(reason, response["systemMessage"])
                 self.assertEqual(self.store.checkpoint(), 1)
+
+    def test_tool_recording_keeps_ordinary_json_out_of_automatic_writeback(self):
+        task = self.create()
+        data = {"task_id": task, "status": "done", "summary": "Inventory verified with the tool.",
+                "evidence": ["docs/proof.txt"]}
+        self.submit("codex", "example", task, "example", legacy=False)
+        self.hook("codex", "Stop", "example", "example", last_assistant_message=block(data, "json"))
+        self.assertEqual(self.store.checkpoint(), 1)
+
+        context = self.submit("claude", "actual", task, legacy=False)
+        _, command = self.recording_command(context)
+        for outcome in ("applied", "replayed"):
+            result = subprocess.check_output(command, input=json.dumps(data), text=True, cwd=self.docs)
+            self.assertEqual(json.loads(result), {"outcome": outcome})
+        self.hook("claude", "Stop", "actual", last_assistant_message="Inventory verified.")
+        self.assertEqual(self.store.checkpoint(), 2)
+        result = probe(self.docs, task)
+        self.assertIn(data["summary"], result["context"])
+        self.assertEqual(current_task(result["context"])["status"], "done")
+
+    def test_recording_tool_checks_current_turn_and_preserves_conflict_protection(self):
+        task = self.create()
+        old = self.submit("claude", "overlap", task, legacy=False)
+        current = self.submit("claude", "overlap", task, legacy=False)
+        other = self.submit("codex", "parallel", task, "one", legacy=False)
+        old_id, _ = self.recording_command(old)
+        current_id, _ = self.recording_command(current)
+        other_id, _ = self.recording_command(other)
+        data = {"task_id": task, "status": "waiting", "summary": "Current turn update."}
+        with self.assertRaisesRegex(ValueError, "no longer current"):
+            self.store.record_update(old_id, data, self.root)
+        with self.assertRaisesRegex(ValueError, "current project's"):
+            self.store.record_update(current_id, data, self.root.parent)
+        self.hook("claude", "Stop", "overlap", last_assistant_message="Earlier round completed.")
+        self.assertEqual(self.store.record_update(current_id, data, self.root), "applied")
+        self.assertEqual(self.store.record_update(other_id, data, self.root), "conflict")
+        self.hook("codex", "Interrupt", "parallel", "one")
+        with self.assertRaisesRegex(ValueError, "no longer current"):
+            self.store.record_update(other_id, {"memory": [{"title": "Late", "content": "Interrupted"}]}, self.root)
+        self.assertEqual(self.store.checkpoint(), 2)
+
+    def test_ambiguous_work_is_remembered_at_project_level_without_touching_candidates(self):
+        for i in range(3):
+            self.submit("codex", f"create-{i}", "新建任务：比较 27B 模型")
+            self.finish("codex", f"create-{i}", {
+                "new_task": {"title": f"27B 三模型评测总表 分支{i}", "goal": "对照评测方法"},
+                "status": "waiting", "summary": f"已核实分支进展 {i}",
+            })
+        query = "请处理 27B 三模型评测总表"
+        result = self.store.context(query)
+        self.assertEqual(result["task_resolution"], "needs_choice")
+        self.assertEqual(len(result["task_candidates"]), 3)
+        self.assertTrue(all("summary" in choice for choice in result["task_candidates"]))
+        self.assertNotIn("choose a single task ID", result["context"])
+        last_task = result["task_candidates"][0]["id"]
+        self.submit("claude", "report", last_task, legacy=False)
+        context = self.submit("claude", "report", query, legacy=False)
+        turn_id, _ = self.recording_command(context)
+        before = {path: path.read_bytes() for directory in ("task", "task_abstract", "history-todo")
+                  for path in self.store.file(directory).rglob("*.json")}
+        with self.assertRaisesRegex(ValueError, "task selection"):
+            self.store.record_update(turn_id, {"task_id": last_task, "status": "done", "summary": "Wrong task."}, self.root)
+        note = {"memory": [{"title": "27B 三模型评测总表",
+                           "content": "总表已合并并核对。下次使用合并后的总表。 REPORT-VERIFIED",
+                           "evidence": ["docs/proof.txt"]}]}
+        with patch.object(self.store, "project_memory", side_effect=OSError("Interruption after journaling")):
+            with self.assertRaises(OSError):
+                self.store.record_update(turn_id, note, self.root)
+        self.assertEqual(self.store.record_update(turn_id, note, self.root), "replayed")
+        self.hook("claude", "Stop", "report", last_assistant_message="总表已合并并核对。")
+        self.assertEqual(self.store.checkpoint(), 4)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        session = json.loads(self.store.file("_runtime", "sessions", f"{digest('claude', 'report')}.json").read_bytes())
+        self.assertEqual(session["last_task_id"], last_task)
+        catalog = json.loads(self.store.file("memory_index", "index.json").read_bytes())
+        self.assertEqual(len(catalog), 1)
+        self.assertIsNone(catalog[0]["task_id"])
+        for followup in (probe(self.docs, query)["context"], self.submit("codex", "recall", query, "recall", legacy=False)):
+            self.assertIn("REPORT-VERIFIED", followup)
+            self.assertIn("docs/proof.txt", followup)
+            self.assertLessEqual(len(followup.encode("utf-8")), MAX_CONTEXT_BYTES)
 
     def test_rechecked_evidence_remains_recent(self):
         task = self.create()
