@@ -2,7 +2,7 @@
 
 **把项目进展、交接记录和经验留在工作区，换个会话也能接着做。**
 
-[快速开始](#快速开始) · [数据与隐私](#数据与隐私) · [测试](#测试)
+[快速开始](#快速开始) · [数据与隐私](#数据与隐私) · [测试](#测试) · [许可证](#许可证)
 
 Workspace Memory 提供 `workspace-agent` 技能。Codex 和使用 Claude Code 钩子协议的客户端可以共用项目根目录里的 `.workspace-memory/`，按任务读写同一份记录。
 
@@ -20,7 +20,7 @@ Workspace Memory 提供 `workspace-agent` 技能。Codex 和使用 Claude Code �
 
 ### 1. 安装技能
 
-在 Codex 中发送以下命令。访问私有仓库需要已授权的 GitHub 账号和本机 Git 凭证。
+在 Codex 中发送以下命令。
 
 ```text
 $skill-installer install https://github.com/holamochi/workspace-memory/tree/main/skills/workspace-agent
@@ -45,7 +45,7 @@ $skill-installer install https://github.com/holamochi/workspace-memory/tree/main
 终端入口可直接完成文件盘点、概览生成和钩子注册。下面这组命令跳过历史采样。
 
 ```sh
-gh repo clone holamochi/workspace-memory
+git clone https://github.com/holamochi/workspace-memory.git
 cd workspace-memory
 
 project_root="/absolute/path/to/your/project"
@@ -149,3 +149,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试覆盖历史任务去重、跨布局续接、迁移回滚、写回兼容性、上下文上限和归档。旧版续接和写回流程曾在 macOS 上通过 T3 DeepSeek V4.1 Flash 验证。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。
