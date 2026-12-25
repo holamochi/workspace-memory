@@ -12,7 +12,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, write_json
+from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, split_overview, write_json, writes_files
 from workspace_inspect import survey
 from workspace_start import StartupContext, probe
 
@@ -282,6 +282,281 @@ class WorkspaceTests(unittest.TestCase):
             self.store.record_update(other_id, {"memory": [{"title": "Late", "content": "Interrupted"}]}, self.root)
         self.assertEqual(self.store.checkpoint(), 2)
 
+    def test_one_turn_records_several_tasks_and_each_distinct_update_once(self):
+        task, other = self.create(), self.create_second_task()
+        turn, _ = self.recording_command(self.submit("claude", "batch", "Do three things", legacy=False))
+        done = {"status": "done", "verification": "Checked."}
+        updates = [
+            {"task_id": task, "summary": "Inventory verified.", **done,
+             "memory": [{"title": "Ridge source", "content": "Ridge entries come from the field log."}]},
+            {"task_id": other, "summary": "Second task verified.", **done,
+             "memory": [{"title": "Rounding", "content": "Totals keep two decimals."}]},
+            {"new_task": {"title": "Pressure table", "goal": "Convert bar to psi"}, "summary": "Table added.", **done},
+            {"new_task": {"title": "Volume table", "goal": "Convert litres"}, "summary": "Table added.", **done},
+        ]
+        start = self.store.checkpoint()
+        for update in updates[:3]:
+            self.assertEqual(self.store.record_update(turn, update, self.root), "applied")
+        with patch.object(self.store, "project_memory", side_effect=OSError("Interruption after journaling")):
+            with self.assertRaises(OSError):
+                self.store.record_update(turn, updates[3], self.root)
+        for update in updates:
+            self.assertEqual(self.store.record_update(turn, update, self.root), "replayed")
+        self.assertEqual(self.store.record_update(turn, {"task_id": task, "summary": "Added a header.", **done},
+                                                  self.root), "applied")
+        self.assertEqual(self.store.checkpoint(), start + 5)
+        tasks = {row["title"]: row for row in json.loads(self.store.file("task_abstract", "tasks.json").read_text())}
+        self.assertEqual(tasks["Pressure table"]["status"], "done")
+        self.assertNotEqual(tasks["Pressure table"]["id"], tasks["Volume table"]["id"])
+        self.assertEqual(json.loads(self.store.task_file(task).read_text())["revision"], 3)
+        titles = [row["title"] for row in json.loads(self.store.file("memory_index", "index.json").read_text())]
+        self.assertEqual((len(titles), titles.count("Ridge source"), titles.count("Rounding")), (4, 1, 1))
+
+        self.assertEqual(self.store.record_update(turn, {"memory": [{"title": "Late", "content": "Saved last."}]},
+                                                  self.root), "applied")
+        session = json.loads(self.store.file("_runtime", "sessions", f"{digest('claude', 'batch')}.json").read_text())
+        self.assertEqual(session["last_task_id"], task)
+        self.assertEqual(self.hook("claude", "Stop", "batch"), {})
+        self.submit("claude", "batch", "Next question", legacy=False)
+        with self.assertRaisesRegex(ValueError, "no longer current"):
+            self.store.record_update(turn, {"task_id": task, "summary": "Too late.", **done}, self.root)
+
+    def test_conflicting_update_can_be_merged_after_reading_the_latest_revision(self):
+        task = self.create()
+        first, _ = self.recording_command(self.submit("claude", "first", task, legacy=False))
+        _, command = self.recording_command(self.submit("claude", "second", "The totals look wrong", legacy=False))
+
+        def record(update):
+            return json.loads(subprocess.check_output(command, input=json.dumps(update), text=True, cwd=self.root))
+
+        update = {"task_id": task, "status": "in_progress", "summary": "Added the reverse table."}
+        self.store.record_update(first, {**update, "summary": "Fixed the totals.", "next": "Review"}, self.root)
+        response = record(update)
+        self.assertEqual(response["outcome"], "conflict")
+        self.assertEqual(response["current"]["revision"], 2)
+        self.assertEqual(response["current"]["recent"][-1], "Fixed the totals.")
+        self.assertIn("base_revision 2", response["action"])
+        self.assertEqual(record({**update, "base_revision": 1})["outcome"], "conflict")
+        self.assertEqual(record({**update, "base_revision": 2}), {"outcome": "applied"})
+        state = json.loads(self.store.task_file(task).read_text())
+        self.assertEqual([entry["summary"] for entry in state["recent"]], ["Fixed the totals.", update["summary"]])
+        self.assertEqual(self.hook("claude", "Stop", "second"), {})
+
+    def test_recording_tool_accepts_an_explicit_task_when_the_prompt_match_is_wrong_or_missing(self):
+        task = self.create()
+        other = self.create_second_task()
+        update = {"task_id": task, "status": "in_progress", "summary": "Recounted the ridge entries."}
+        prompts = {"unmatched": "The totals look wrong", "ambiguous": f"Compare {task} and {other}", "mismatched": other}
+        turns = {}
+        for revision, (session, prompt) in enumerate(prompts.items(), 2):
+            turns[session], _ = self.recording_command(self.submit("claude", session, prompt, legacy=False))
+            self.assertEqual(self.store.record_update(turns[session], update, self.root), "applied")
+            self.assertEqual(json.loads(self.store.task_file(task).read_text())["revision"], revision)
+        self.assertEqual(json.loads(self.store.task_file(other).read_text())["revision"], 1)
+
+        late, _ = self.recording_command(self.submit("claude", "late", "The totals look wrong", legacy=False))
+        fresh, _ = self.recording_command(self.submit("codex", "fresh", task, "one", legacy=False))
+        with self.assertRaisesRegex(ValueError, "Unknown task_id"):
+            self.store.record_update(late, {**update, "task_id": "T-000000000000"}, self.root)
+        self.assertEqual(self.store.record_update(fresh, update, self.root), "applied")
+        self.assertEqual(self.store.record_update(late, update, self.root), "conflict")
+        self.assertEqual(self.store.record_update(late, {**update, "task_id": other}, self.root), "applied")
+
+        # Separate work gets its own task even when the prompt resembles others.
+        write_json(self.store.file("history-todo", "to-verify.json"), [{
+            "key": "tide", "title": "Tide survey", "status": "to_verify", "summary": "Check", "next": "", "sources": []}])
+        for number, prompt in enumerate((task, f"Compare {task} and {other}", "Tide survey")):
+            turn, _ = self.recording_command(self.submit("claude", f"separate-{number}", prompt, legacy=False))
+            new = {"status": "todo", "summary": "Planned."}
+            for title, reason in (("ridge INVENTORY.", task), ("ridgeline", task), ("Tide survey", "needs verification")):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.store.record_update(turn, {**new, "new_task": {"title": title, "goal": "Again"}}, self.root)
+            title = f"Separate item {number}"
+            self.assertEqual(self.store.record_update(turn, {**new, "new_task": {"title": title, "goal": "New"}}, self.root),
+                             "applied")
+            self.assertIsNotNone(self.store.find_task(title))
+
+        # Turns submitted before an upgrade keep the earlier rule.
+        old, _ = self.recording_command(self.submit("claude", "upgraded", "The totals look wrong", legacy=False))
+        path = self.store.file("_runtime", "turns", f"{old}.json")
+        write_json(path, {key: value for key, value in json.loads(path.read_text()).items() if key != "base_sequence"})
+        with self.assertRaisesRegex(ValueError, "task selected"):
+            self.store.record_update(old, update, self.root)
+
+    def test_overview_status_follows_records_without_changing_the_prose(self):
+        self.control("init", "--history-limit", "0")
+        path = self.store.file("OVERVIEW.md")
+        marker, prose = split_overview(path.read_text())
+        self.assertIn("还没有任务和记忆", path.read_text())
+        task = self.create()
+        text = path.read_text()
+        for expected in ("等待 1", "Ridge inventory", task, "RIDGE-FIRST", "Cross-check the count", "Ridge inventory rule"):
+            self.assertIn(expected, text)
+        self.assertEqual((split_overview(text)[0][0], split_overview(text)[1]), (marker[0], prose))
+        self.assertEqual(json.loads(self.control("doctor").stdout)["checks"]["overview"], "generated")
+
+        self.submit("claude", "finish", task)
+        update = {"task_id": task, "status": "done", "summary": "Count matched.", "verification": "Compared the source"}
+        path.write_text(text.replace("## 项目概况", "## 项目概况\n\nHand-written note."))
+        self.finish("claude", "finish", update)
+        text = path.read_text()
+        self.assertIn("已完成 1", text)
+        self.assertRegex(text, r"Ridge inventory（\d{4}-\d{2}-\d{2}）Count matched\.")
+        self.assertIn("Hand-written note.", text)
+        self.assertEqual(text.count("workspace-agent-status:start"), 1)
+        self.assertEqual(json.loads(self.control("doctor").stdout)["checks"]["overview"], "edited_or_unowned")
+
+        # A damaged section is reported and never blocks the saved record.
+        damaged = text.replace("<!-- workspace-agent-status:end -->", "")
+        path.write_text(damaged)
+        self.submit("claude", "finish", task)
+        self.finish("claude", "finish", {**update, "summary": "Count matched again."})
+        self.assertEqual(self.store.checkpoint(), 3)
+        self.assertEqual(path.read_text(), damaged)
+        self.assertEqual(json.loads(self.control("doctor", check=False).stdout)["status"], "needs_attention")
+
+    def test_recorded_overview_edits_are_exact_owned_and_replayed_once(self):
+        self.control("init", "--history-limit", "0")
+        path = self.store.file("OVERVIEW.md")
+        old = "已建立工作区的目录与来源索引，可据此补充项目目的和近期进展。"
+        note = {"memory": [{"title": "Release status", "content": "Version 0.3 shipped."}]}
+
+        def record(session, delta):
+            turn, _ = self.recording_command(self.submit("claude", session, "Update the summary", legacy=False))
+            return turn, self.store.record_update(turn, delta, self.root)
+
+        for session, (edit, reason) in enumerate((
+            ({"old": "not present", "new": "text"}, "exactly once"),
+            ({"old": "工作区", "new": "text"}, "exactly once"),
+            ({"old": old, "new": "<!-- workspace-agent-status:start -->"}, "reserved"),
+            ({"old": old}, "exact old text"),
+        )):
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, reason):
+                record(f"invalid-{session}", {**note, "overview": [edit]})
+        self.assertEqual(self.store.checkpoint(), 0)
+
+        turn, _ = self.recording_command(self.submit("claude", "interrupted", "Update the summary", legacy=False))
+        delta = {**note, "overview": [{"old": old, "new": old + "0.3 已发布。"}]}
+        with patch.object(self.store, "project_overview", side_effect=OSError("Interruption after the edit")):
+            with self.assertRaises(OSError):
+                self.store.record_update(turn, delta, self.root)
+        self.assertEqual(self.store.record_update(turn, delta, self.root), "replayed")
+        self.assertEqual(path.read_text().count("0.3 已发布。"), 1)
+        self.assertIn("Release status", path.read_text())
+        self.assertEqual(json.loads(self.control("doctor").stdout)["checks"]["overview"], "generated")
+
+        path.write_text(path.read_text().replace("0.3 已发布。", "0.4 已发布。"))
+        edit = {"overview": [{"old": "0.3 已发布。", "new": "0.4 已发布。"}]}
+        self.assertEqual(record("direct", edit)[1], "no_change")
+
+    def transcript(self, client, *commands, tool=None):
+        path = self.root.parent / f"{client}.jsonl"
+        rows = []
+        for command in commands:
+            if client == "claude":
+                call = {"type": "tool_use", "name": tool or "Bash", "input": {"command": command}}
+                rows.append({"timestamp": "2099-01-01T00:00:00.000Z", "message": {"content": [call]}})
+            else:
+                script = f"text(await tools.exec_command({{cmd:{json.dumps(command)}}}))"
+                call = {"type": "custom_tool_call", "name": tool or "exec", "input": script}
+                rows.append({"timestamp": "2099-01-01T00:00:00.000Z", "payload": call})
+        old = {"timestamp": "2000-01-01T00:00:00Z", "message": {"content": [{"type": "tool_use", "name": "Write", "input": {}}]}}
+        # Claude also stores untimed copies of earlier requests, which can hold calls from any turn.
+        copies = [{"type": "api-request-blob", "message": old["message"]}] if client == "claude" else []
+        path.write_text("".join(json.dumps(row) + "\n" for row in [old, *rows, *copies]) + "{broken\n")
+        return str(path)
+
+    def test_stop_asks_once_for_a_record_after_unrecorded_changes(self):
+        def stop(client, session, transcript, **payload):
+            return self.hook(client, "Stop", session, "turn" if client == "codex" else None,
+                             transcript_path=transcript, last_assistant_message="Finished.", **payload)
+
+        def submit(client, session):
+            context = self.submit(client, session, "Fix the export", "turn" if client == "codex" else None, legacy=False)
+            return self.recording_command(context)
+
+        for client in ("claude", "codex"):
+            edited = self.transcript(client, "sed -i '' 's/a/b/' docs/proof.txt")
+            with self.subTest(client=client):
+                turn, command = submit(client, "edited")
+                response = stop(client, "edited", edited)
+                text = (response["reason"] if client == "codex" else response["hookSpecificOutput"]["additionalContext"])
+                self.assertEqual(response.get("decision"), "block" if client == "codex" else None)
+                self.assertIn("files changed", text)
+                self.assertIn(f"record {turn}", text)
+                note = {"memory": [{"title": f"Export fix {client}", "content": f"Saved after the reminder by {client}."}]}
+                self.assertEqual(self.store.record_update(turn, note, self.root), "applied")
+                self.assertEqual(stop(client, "edited", edited, stop_hook_active=True), {})
+
+                submit(client, "ignored")
+                self.assertTrue(stop(client, "ignored", edited))
+                self.assertEqual(stop(client, "ignored", edited), {})
+
+                submit(client, "read-only")
+                self.assertEqual(stop(client, "read-only", self.transcript(client, "cat docs/proof.txt | head")), {})
+                submit(client, "missing-transcript")
+                self.assertEqual(stop(client, "missing-transcript", str(self.root / "absent.jsonl")), {})
+                submit(client, "continued")
+                self.assertEqual(stop(client, "continued", edited, stop_hook_active=True), {})
+
+                quiet = self.transcript(client, "ls")
+                _, command = submit(client, "failed")
+                for payload in ("{not json", json.dumps({"task_id": "T-000000000000", "status": "todo", "summary": "x"})):
+                    self.assertEqual(subprocess.run(command, input=payload, text=True, capture_output=True,
+                                                    cwd=self.root).returncode, 1)
+                response = stop(client, "failed", quiet)
+                self.assertIn("Unknown task_id", json.dumps(response))
+
+                turn, _ = submit(client, "nothing-new")
+                self.assertEqual(self.store.record_update(turn, {"memory": []}, self.root), "no_change")
+                self.assertEqual(stop(client, "nothing-new", self.transcript(client, "echo hi > docs/new.txt")), {})
+
+    def test_changes_made_by_a_claude_subagent_count_for_the_turn(self):
+        transcript = Path(self.transcript("claude", "git status"))
+        folder = transcript.with_suffix("") / "subagents"
+        folder.mkdir(parents=True)
+        for name, stamp, expected in (("earlier", "2000-01-01T00:00:00Z", False), ("current", "2099-01-01T00:00:00Z", True)):
+            with self.subTest(name=name):
+                call = {"type": "tool_use", "name": "Edit", "input": {}}
+                (folder / f"agent-{name}.jsonl").write_text(json.dumps({"timestamp": stamp, "message": {"content": [call]}}))
+                self.submit("claude", name, "Fix the export with a subagent", legacy=False)
+                self.assertEqual(bool(self.hook("claude", "Stop", name, transcript_path=str(transcript))), expected)
+
+    def test_message_sent_mid_work_keeps_earlier_changes_in_the_final_check(self):
+        for event, expected in ((None, True), ("Stop", False)):
+            with self.subTest(event=event):
+                session = f"steered-{event}"
+                self.submit("claude", session, "Fix the export", legacy=False)
+                path = max(self.store.file("_runtime", "turns").glob("*.json"), key=lambda item: item.stat().st_mtime_ns)
+                write_json(path, {**json.loads(path.read_text()), "work_started_at": "2026-01-01T00:00:00+00:00"})
+                transcript = self.root.parent / "steered.jsonl"
+                call = {"type": "tool_use", "name": "Edit", "input": {}}
+                transcript.write_text(json.dumps({"timestamp": "2026-01-01T00:00:05Z", "message": {"content": [call]}}) + "\n")
+                if event:
+                    self.hook("claude", event, session, stop_hook_active=True)
+                self.submit("claude", session, "Also check the header", legacy=False)
+                self.assertEqual(bool(self.hook("claude", "Stop", session, transcript_path=str(transcript))), expected)
+
+    def test_shell_changes_are_told_apart_from_reads_and_scratch_work(self):
+        changes = (
+            "echo done > notes.md", "python3 build.py >> 'build log.txt'", "git -c user.name=x commit -m 'done'",
+            "cp /tmp/draft.md docs/draft.md", "cd src && sed -i '' 's/a/b/' app.py",
+            "python3 - <<'E'\nopen('app.py','w').write(s)\nE", "ssh node 'cat report > /data/report.txt'",
+            "cat > docs/new.md <<'EOF'\ntext\nEOF",
+        )
+        reads = (
+            "rg -n 'a > b.txt' src 2>/dev/null | head", "git status && git log -1", "awk '$3 > 5' data.csv",
+            "python3 - <<'E'\nprint(open('app.py').read())\nE", "ls 2>&1", "rm -rf build", "echo done > /dev/null",
+            "cd /private/tmp/work && echo x > a.txt", "S=/tmp/work; cp docs/proof.txt $S/copy.txt",
+            "python3 -c 'print(1 if 3 > 2 else 0)'",
+        )
+        for command in changes:
+            with self.subTest(command=command):
+                self.assertTrue(writes_files(command))
+        for command in reads:
+            with self.subTest(command=command):
+                self.assertFalse(writes_files(command))
+
     def test_run_estimate_is_computed_and_preserved_during_an_active_run(self):
         estimate = evaluation_samples()
         context = self.submit("codex", "evaluate", "新建任务：分批评测", legacy=False)
@@ -377,8 +652,9 @@ class WorkspaceTests(unittest.TestCase):
         turn_id, _ = self.recording_command(context)
         before = {path: path.read_bytes() for directory in ("task", "task_abstract", "history-todo")
                   for path in self.store.file(directory).rglob("*.json")}
-        with self.assertRaisesRegex(ValueError, "task selection"):
-            self.store.record_update(turn_id, {"task_id": last_task, "status": "done", "summary": "Wrong task."}, self.root)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.store.record_update(turn_id, {"new_task": {"title": "27b 三模型评测总表 分支0。", "goal": "Duplicate"},
+                                               "status": "waiting", "summary": "Unclear owner."}, self.root)
         note = {"memory": [{"title": "27B 三模型评测总表",
                            "content": "总表已合并并核对。下次使用合并后的总表。 REPORT-VERIFIED",
                            "evidence": ["docs/proof.txt"]}]}
@@ -862,7 +1138,7 @@ class WorkspaceTests(unittest.TestCase):
         write_json(report, {"workspace": source["workspace"], "t3_sources": [source],
                             "tasks": [confirmed, pending, overlap]})
         self.control("init", "--report", str(report))
-        overview = self.store.file("OVERVIEW.md").read_bytes()
+        overview = self.store.file("OVERVIEW.md").read_text()
         status_file = self.store.file("history-todo", "status.json")
         pending_file = self.store.file("history-todo", "to-verify.json")
         statuses = json.loads(status_file.read_text())
@@ -884,7 +1160,9 @@ class WorkspaceTests(unittest.TestCase):
         self.control("init", "--report", str(report))
         self.assertEqual(self.store.checkpoint(), 3)
         self.assertEqual(self.store.task_file(history_id).read_bytes(), updated)
-        self.assertEqual(self.store.file("OVERVIEW.md").read_bytes(), overview)
+        refreshed = self.store.file("OVERVIEW.md").read_text()
+        self.assertEqual(split_overview(refreshed)[1], split_overview(overview)[1])
+        self.assertIn("等待 2", refreshed)
 
         resolved = {**pending, "status": "done", "verification": "Located the signed calibration sheet."}
         write_json(report, {"workspace": source["workspace"], "t3_sources": [source], "tasks": [resolved]})

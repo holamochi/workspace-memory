@@ -157,8 +157,10 @@ def diagnose(root):
 
     def verify_overview():
         target = agent / overview.OVERVIEW
-        if plan.read(target) is None:
+        file = plan.read(target)
+        if file is None:
             return "missing"
+        overview.split_overview(file.data.decode("utf-8"))
         return "generated" if overview.owned(target, manifest["workspace_id"]) else "edited_or_unowned"
 
     checks["files"] = record("registration", verify_install)

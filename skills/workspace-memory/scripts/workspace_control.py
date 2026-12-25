@@ -13,6 +13,7 @@ import install_workspace as installer
 import workspace_diagnostics as diagnostics
 import workspace_history as history
 import workspace_overview as overview
+from workspace_agent import Workspace
 
 
 ARCHIVE_ROOT = ".workspace-agent-archives"
@@ -243,7 +244,9 @@ def initialize(root, args):
         overview.save(root, path, marker["workspace_id"], body)
         print(f"Workspace overview saved: {path}")
     else:
-        print(f"Retained existing overview: {path}")
+        print(f"Retained existing overview text: {path}")
+    # This command already holds the exclusive project lock.
+    Workspace(root).project_overview()
 
 
 def preview_uninstall(root, archive_data):

@@ -1,15 +1,13 @@
 """Render a sourced orientation without modifying the active task ledger."""
 
-import hashlib
 import re
 from dataclasses import dataclass
 
 import install_workspace as installer
+from workspace_agent import OVERVIEW, mark_overview, owns_overview, split_overview
 from workspace_inspect import scrub
 
 
-OVERVIEW = "OVERVIEW.md"
-MARKER = re.compile(r"<!-- workspace-agent-overview ([a-f0-9-]+) ([0-9a-f]{64}) -->\n")
 KINDS = {"verified": "现场已核对", "historical": "历史线索", "to_verify": "待核实"}
 T3_LINK = re.compile(r"\[[^\r\n]+\]\(t3-thread://v2/[^)\s]+\)")
 
@@ -55,12 +53,11 @@ def owned(path, workspace_id):
     record = installer.read_file(path)
     if record is None:
         return False
-    text = record.data.decode("utf-8")
-    match = MARKER.match(text)
-    return bool(
-        match and match[1] == workspace_id
-        and hashlib.sha256(text[match.end():].encode("utf-8")).hexdigest() == match[2]
-    )
+    try:
+        marker, prose = split_overview(record.data.decode("utf-8"))
+    except ValueError:
+        return False
+    return owns_overview(marker, prose) and marker[1] == workspace_id
 
 
 def parse_report(path, inspection):
@@ -156,9 +153,7 @@ def render(inspection, report):
 
 
 def save(root, path, workspace_id, body):
-    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     plan = installer.Plan(root)
     prior = plan.read(path)
-    data = f"<!-- workspace-agent-overview {workspace_id} {digest} -->\n{body}".encode("utf-8")
-    plan.set(path, prior, data)
+    plan.set(path, prior, (mark_overview(workspace_id, body) + body).encode("utf-8"))
     plan.apply()

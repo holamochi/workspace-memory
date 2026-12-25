@@ -34,13 +34,19 @@ MAX_MEMORY_CONTENT_BYTES = 1000
 MAX_MEMORY_PREVIEW_BYTES = 540
 PREFERRED_MEMORY_PREVIEW_BYTES = 320
 MAX_UPDATE_BYTES = 14000
+MAX_OVERVIEW_BYTES = 48000
+MAX_OVERVIEW_OPEN_TASKS = 8
+MAX_OVERVIEW_DONE_TASKS = 3
+MAX_OVERVIEW_MEMORIES = 5
+MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
+OVERVIEW = "OVERVIEW.md"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 TURN_REFERENCE = re.compile(r"(?:[0-9a-f]{24}|[0-9a-f]{32})\Z")
 TASK_REFERENCE = re.compile(r"t-[a-z0-9]{12}\Z")
 REPLY_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})([^\r\n]*)", re.MULTILINE)
 UPDATE_FIELDS = {
     "task_id", "new_task", "status", "summary", "next", "evidence", "verification", "paths", "memory",
-    "run_estimate",
+    "run_estimate", "overview", "base_revision",
 }
 T3_SENDER = re.compile(r'\A\[T3 Code: the agent in T3 thread "[^"\r\n]+" sent this message, not the user\.\]\r?\n\r?\n')
 CONTINUE = re.compile(r"^(?:(?:请(?:帮我)?\s*)?(?:继续|接手|接着)|(?:please\s+)?(?:continue|resume|take over)\b)\s*[:：]?\s*", re.I)
@@ -59,6 +65,32 @@ STATUS_CHANGE = re.compile(
     r"(?:done|todo|waiting|blocked|in_progress|已?完成|已?阻塞|待办|等待(?:中)?|进行中)"
     r"(?:状态)?\s*[。.!！?？]*\s*$", re.I,
 )
+OVERVIEW_MARKER = re.compile(r"<!-- workspace-agent-overview ([a-f0-9-]+) ([0-9a-f]{64}) -->\n")
+STATUS_START = "<!-- workspace-agent-status:start -->"
+STATUS_END = "<!-- workspace-agent-status:end -->"
+STATUS_SECTION = re.compile(re.escape(STATUS_START) + r"\n.*?\n" + re.escape(STATUS_END) + r"\n\n", re.S)
+STATUS_LABELS = {"in_progress": "进行中", "blocked": "阻塞", "waiting": "等待", "todo": "待办", "done": "已完成"}
+EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"}
+SHELL_TOOLS = {"Bash", "shell", "shell_command", "local_shell", "exec_command", "exec"}
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)(?:\n[ \t]*\2(?=\s|$)|\Z)", re.S)
+QUOTED = re.compile(r"'([^']*)'|\"((?:[^\"\\]|\\.)*)\"", re.S)
+REDIRECT = re.compile(r"(?<![\w&=<>-])(?:1|&)?>{1,2}\s*([^\s;&|()<>]+)")
+WRITE_COMMAND = re.compile(
+    r"(?:^|[;&|(\n]|\b(?:sudo|xargs|then|do|else)\s)\s*"
+    r"((?:cp|mv|ln|install|rsync|truncate|patch|tee)\b|sed\s+(?:-\S+\s+)*-i|perl\s+-\S*i"
+    r"|git\s+(?:-[cC]\s+\S+\s+)*(?:commit|mv|rm|apply|merge|cherry-pick|revert)\b)([^;&|\n]*)"
+)
+WRITE_CODE = re.compile(
+    r"\.write_(?:text|bytes)\(|\bopen\([^)\n]*,\s*(?:mode\s*=\s*)?['\"][wax]|\bjson\.dump\(|\.to_(?:csv|json|parquet|excel)\("
+    r"|\.savefig\(|\bwriteFile(?:Sync)?\(|\bshutil\.(?:copy\w*|move|rmtree)\(|\bos\.(?:replace|rename|remove|unlink)\("
+)
+SCRIPT_COMMAND = re.compile(
+    r"\bcmd[\"']?\s*:\s*(?:`((?:[^`\\]|\\.)*)`|\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)')", re.S)
+NESTED_SHELL = re.compile(r"\b(?:ssh|bash|zsh|sh)\b")
+CHANGE_DIRECTORY = re.compile(r"(?:^|[;&|(\n]|\s)cd\s+([^\s;&|()]+)")
+SHELL_VARIABLE = re.compile(r"(?:^|[;&\n])\s*(?:export\s+)?([A-Za-z_]\w*)=([^\s;&|()$`]+)")
+ABSOLUTE_PATH = re.compile(r"['\"](/[\w.-]+/[^'\"\s]*)")
+SCRATCH_PATH = re.compile(r"/dev/|/(?:private/)?tmp/|/(?:private/)?var/folders/|\$\{?(?:TMPDIR|SCRATCH)")
 REPLY_GUIDANCE = (
     "Keep Workspace Agent IDs and writebacks internal. Ask only if choices affect work. "
     "Compare options by purpose and verified differences."
@@ -66,12 +98,23 @@ REPLY_GUIDANCE = (
 WRITE_GUIDANCE = (
     "For verified progress run `python3 .workspace-agent/workspace_agent.py record {turn}` from project root "
     "before replying. Skip examples and read-only answers. Omit secrets.\n"
-    "Send one JSON object on stdin. Use matching task_id or, for new unbound work, new_task(title,goal[,acceptance,aliases]). "
+    "Send one JSON object on stdin. Use the task_id you worked on, even if unmatched, or for separate new work "
+    "new_task(title,goal[,acceptance,aliases]). One object covers one task, so record each task you worked on. "
     "Set status (todo|in_progress|waiting|blocked|done), summary, next, evidence (relative paths), verification. "
     "Optional paths[] take path, purpose and host for absolute SSH paths.\n"
     "Keep one-off results in tasks. For reusable decisions, methods or verified facts run `candidates` first. "
     "Use memory[] with stable title, content and supersedes for replacements. If unassigned send only memory. "
-    "Check training/evaluation logs for run_estimate (workspace-agent/references/recording.md)."
+    "If OVERVIEW.md prose is now wrong, add overview[] with exact old and new text instead of editing the file. "
+    "Check training/evaluation logs for run_estimate (workspace-memory/references/recording.md)."
+)
+REVIEW_GUIDANCE = (
+    "Workspace Agent: {reason}, and this turn has no project record. Check once whether verified task progress, "
+    "a reusable memory, or outdated OVERVIEW.md prose is worth saving. If so, run "
+    "`python3 .workspace-agent/workspace_agent.py record {turn}` from project root with one JSON object on stdin. "
+    "If not, change nothing. This is optional and will not be asked again this turn. "
+    "If you ran nothing, close with one short sentence in the user's language, without IDs. If you ran a tool, or a "
+    "program or another agent reads your final message, end by repeating your answer in full, since only the last "
+    "message may be shown."
 )
 
 
@@ -281,6 +324,137 @@ def parse_reply_update(reply):
     if delta is not None and any(ordinary_update(body) is not None for body, _ in generic[:-1]):
         raise ValueError("Expected one task update in the final reply")
     return delta
+
+
+def one_line(value, budget):
+    value = " ".join(value.split()).replace("<!--", "<! --")
+    return value if len(value.encode("utf-8")) <= budget else clip(value, budget - 3).rstrip() + "…"
+
+
+def split_overview(text):
+    """Return the ownership marker and the prose, leaving out the generated status section."""
+    marker = OVERVIEW_MARKER.match(text)
+    prose = STATUS_SECTION.sub("", text[marker.end():] if marker else text, count=1)
+    if STATUS_START in prose or STATUS_END in prose:
+        raise ValueError("The generated status section in OVERVIEW.md is incomplete")
+    return marker, prose
+
+
+def owns_overview(marker, prose):
+    return marker is not None and hashlib.sha256(prose.encode("utf-8")).hexdigest() == marker[2]
+
+
+def mark_overview(workspace_id, prose):
+    return f"<!-- workspace-agent-overview {workspace_id} {hashlib.sha256(prose.encode('utf-8')).hexdigest()} -->\n"
+
+
+def writes_files(command):
+    """Recognize shell commands that change files outside scratch directories."""
+    embedded = []
+
+    def lift(match):
+        embedded.append(match[4])
+        return f"<<HELD{len(embedded) - 1} {match[3]}\n"
+
+    def unquote(match):
+        value = match[1] if match[1] is not None else match[2]
+        if not re.search(r"\s", value):
+            return value
+        embedded.append(value)
+        return f"HELD{len(embedded) - 1}"
+
+    def scratch(value, position):
+        if value.startswith(("/", "~", "$")):
+            return bool(SCRATCH_PATH.match(value))
+        directories = [match for match in CHANGE_DIRECTORY.finditer(outline) if match.end() <= position]
+        return bool(directories) and bool(SCRATCH_PATH.match(directories[-1][1]))
+
+    outline = QUOTED.sub(unquote, HEREDOC.sub(lift, command))
+    for name, value in SHELL_VARIABLE.findall(outline):
+        outline = re.sub(rf"\$(?:{name}\b|\{{{name}\}})", lambda _: value, outline)
+    if any(not scratch(match[1], match.start()) for match in REDIRECT.finditer(outline)):
+        return True
+    for match in WRITE_COMMAND.finditer(outline):
+        paths = [value for value in match[2].split() if not value.startswith(("-", "HELD"))] or ["."]
+        # Copies and moves change their destination.
+        if not scratch(paths[-1], match.start()):
+            return True
+    nested = bool(NESTED_SHELL.search(outline))
+    for index, body in enumerate(embedded):
+        held = re.search(rf"HELD{index}\b", outline)
+        elsewhere = any(not SCRATCH_PATH.match(value) for value in ABSOLUTE_PATH.findall(body))
+        if WRITE_CODE.search(body) and (elsewhere or not scratch(".", held.start() if held else 0)):
+            return True
+        if nested and writes_files(body):
+            return True
+    return False
+
+
+def codex_commands(text):
+    """Extract shell text from function arguments or from a script that calls exec_command."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = None
+    if isinstance(value, dict):
+        command = value.get("cmd") or value.get("command") or ""
+        return [command if isinstance(command, str) else " ".join(map(str, command))]
+    found = [next(filter(None, groups), "") for groups in SCRIPT_COMMAND.findall(text)]
+    return [value.replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'") for value in found] or [text]
+
+
+def tool_calls(row):
+    """Yield tool names and shell commands from one Claude or Codex transcript row."""
+    message = row.get("message")
+    if isinstance(message, dict) and isinstance(message.get("content"), list):
+        for entry in message["content"]:
+            if isinstance(entry, dict) and entry.get("type") == "tool_use":
+                value = entry.get("input")
+                yield entry.get("name"), [str(value.get("command", ""))] if isinstance(value, dict) else []
+    payload = row.get("payload")
+    if isinstance(payload, dict) and payload.get("type") in {"function_call", "custom_tool_call", "local_shell_call"}:
+        value = payload.get("input") or payload.get("arguments") or payload.get("action") or ""
+        text = value if isinstance(value, str) else json_text(value)
+        name = "apply_patch" if "*** Begin Patch" in text else payload.get("name") or "local_shell"
+        yield name, codex_commands(text)
+
+
+def changed_files(transcript, since):
+    """Check this turn's tool calls. Claude keeps those of subagents in a folder beside the transcript."""
+    if not transcript:
+        return False
+    path = Path(transcript)
+    started = datetime.fromisoformat(since).timestamp()
+    recent = [file for file in path.with_suffix("").glob("subagents/*.jsonl") if file.stat().st_mtime >= started]
+    return any(changed_in_transcript(file, since) for file in (path, *recent))
+
+
+def changed_in_transcript(transcript, since):
+    """Unreadable transcripts count as unchanged."""
+    try:
+        with open(transcript, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - MAX_TRANSCRIPT_BYTES))
+            lines = handle.read(MAX_TRANSCRIPT_BYTES).splitlines()
+        for line in reversed(lines):
+            if b'"tool_use"' not in line and b'_call"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            # Claude's untimed request copies can hold calls from earlier turns.
+            if not isinstance(row, dict) or not row.get("timestamp"):
+                continue
+            if str(row["timestamp"])[:19] < since[:19]:
+                break
+            for name, commands in tool_calls(row):
+                if name in EDIT_TOOLS or name in SHELL_TOOLS and any(
+                    "workspace_agent.py record" not in command and writes_files(command) for command in commands
+                ):
+                    return True
+    except (OSError, TypeError, RecursionError):
+        pass
+    return False
 
 
 def recent_items(previous, current, limit):
@@ -744,13 +918,17 @@ class Workspace:
     def prepare_delta(self, turn, delta):
         fields(delta, UPDATE_FIELDS, "update")
         attribution = {key: turn[key] for key in ("id", "client", "session_id", "session_key")}
-        if delta.keys() == {"memory"}:
-            memory = self.normalize_memory(delta["memory"], turn, None, [])
-            if not memory:
+        overview = self.prepare_overview(delta["overview"]) if "overview" in delta else None
+        extra = {"overview": overview} if overview else {}
+        if delta and delta.keys() <= {"memory", "overview"}:
+            memory = self.normalize_memory(delta.get("memory", []), turn, None, [])
+            if not memory and not overview:
                 return None
-            return {**attribution, "at": now(), "task_id": None, "paths": [], "memory": memory}
+            return {**attribution, "at": now(), "task_id": None, "paths": [], "memory": memory, **extra}
 
-        if (turn.get("prompt_snapshot") or {}).get("task_resolution"):
+        # Only the recording tool states its task deliberately. Text parsed from replies keeps the matched task.
+        explicit = turn.get("writeback") == "tool" and "base_sequence" in turn
+        if (turn.get("prompt_snapshot") or {}).get("task_resolution") and not explicit:
             raise ValueError("Resolve the task selection before changing task state, or save a project note")
         if ("task_id" in delta) == ("new_task" in delta):
             raise ValueError("Specify task_id or new_task")
@@ -767,9 +945,11 @@ class Workspace:
             raise ValueError("A completed task needs evidence or a verification result")
 
         if "new_task" in delta:
-            if turn["task_id"]:
+            if turn["task_id"] and not explicit:
                 raise ValueError("This turn is bound to an existing task")
             new = fields(delta["new_task"], ("title", "goal", "acceptance", "aliases"), "new_task")
+            if explicit:
+                self.check_new_title(text_field(new.get("title"), "title", 160, True))
             task_id = "T-" + digest(turn["id"])[:12].upper()
             state = {
                 "id": task_id, "title": text_field(new.get("title"), "title", 160, True),
@@ -780,10 +960,20 @@ class Workspace:
             }
         else:
             task_id = delta["task_id"]
-            if not isinstance(task_id, str) or not NAME.fullmatch(task_id) or task_id != turn["task_id"]:
+            if not isinstance(task_id, str) or not NAME.fullmatch(task_id) or (
+                    task_id != turn["task_id"] and not explicit):
                 raise ValueError("Update must target the task selected for the current turn")
+            if not self.task_file(task_id).is_file():
+                raise ValueError("Unknown task_id. Find the existing task with the context command")
             state = read_json(self.task_file(task_id))
-            if state["revision"] != turn["base_revision"]:
+            if explicit and "base_revision" in delta:
+                changed = state["revision"] != delta["base_revision"]
+            elif explicit:
+                changed = any(record["task_id"] == task_id and record.get("turn_id", record["id"]) != turn["turn_id"]
+                              for record in self.records_since(turn["base_sequence"]))
+            else:
+                changed = state["revision"] != turn["base_revision"]
+            if changed:
                 return "conflict"
 
         if delta.get("run_estimate") is not None:
@@ -807,8 +997,116 @@ class Workspace:
             **attribution,
             "at": now(), "task_id": task_id, "revision": revision, "summary": summary,
             "evidence": evidence, "verification": verification,
-            "paths": paths, "memory": memory, "state": state,
+            "paths": paths, "memory": memory, "state": state, **extra,
         }
+
+    def check_new_title(self, title):
+        rows = read_json(self.file("task_abstract", "tasks.json"))
+        pending = self.file("history-todo", "to-verify.json")
+        if pending.is_file():
+            rows += read_json(pending)
+        for row in rows:
+            if task_phrase(title) in topic_names(row):
+                raise ValueError(f"A task with this title already exists. Use its task_id {row['id']}" if "id" in row else
+                                 "A historical item with this title still needs verification before it becomes a task")
+
+    def records_since(self, sequence):
+        return [
+            read_json(self.file("_journal", path.name)) for path in sorted(self.file("_journal").glob("*.json"))
+            if int(path.name.split("-", 1)[0]) > sequence
+        ]
+
+    def task_progress(self, task_id):
+        with self.lock():
+            state = read_json(self.task_file(task_id))
+        return {"revision": state["revision"], "status": state["status"], "next": state["next"],
+                "recent": [entry["summary"] for entry in state["recent"]]}
+
+    def read_overview(self):
+        path = self.file(OVERVIEW)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("OVERVIEW.md is missing or is not a regular file")
+        return split_overview(path.read_bytes().decode("utf-8"))
+
+    def prepare_overview(self, raw):
+        _, prose = self.read_overview()
+        before = digest(prose)
+        edits = []
+        for row in items(raw, "overview", 5):
+            fields(row, ("old", "new"), "overview")
+            old, new = row.get("old"), row.get("new")
+            if not isinstance(old, str) or not isinstance(new, str) or not old.strip():
+                raise ValueError("overview entries need the exact old text and its new text")
+            if "\x00" in new or "<!-- workspace-agent-" in new:
+                raise ValueError("overview text contains reserved content")
+            if old not in prose and new.strip() and new in prose:
+                continue  # The file was already edited directly.
+            if prose.count(old) != 1:
+                raise ValueError("overview old text must appear exactly once outside the generated status section")
+            prose = prose.replace(old, new)
+            edits.append({"old": old, "new": new})
+        if len(prose.encode("utf-8")) > MAX_OVERVIEW_BYTES:
+            raise ValueError(f"overview must fit in {MAX_OVERVIEW_BYTES} UTF-8 bytes")
+        return {"before": before, "edits": edits} if digest(prose) != before else None
+
+    def apply_overview(self, change):
+        try:
+            marker, prose = self.read_overview()
+        except (OSError, ValueError):
+            return
+        # A replayed journal entry finds text that already changed and leaves it alone.
+        if digest(prose) != change["before"]:
+            return
+        head = marker[0] if marker else ""
+        owned = owns_overview(marker, prose)
+        for edit in change["edits"]:
+            prose = prose.replace(edit["old"], edit["new"])
+        atomic_text(self.file(OVERVIEW), (mark_overview(marker[1], prose) if owned else head) + prose)
+
+    def status_section(self):
+        states = [read_json(self.file(*path.relative_to(self.agent).parts))
+                  for path in self.file("task").glob("*/state.json")]
+        states.sort(key=lambda row: (row["updated_at"], row["id"]), reverse=True)
+        memories = [row for row in self.memory_index() if row["state"] == "active"]
+        memories.sort(key=lambda row: (row.get("created_at", ""), row["id"]), reverse=True)
+        groups = {status: [row for row in states if row["status"] == status] for status in STATUS_LABELS}
+        lines = [STATUS_START, "## 当前状态", ""]
+        latest = max([row["updated_at"] for row in states] + [row.get("created_at", "") for row in memories], default="")
+        if latest:
+            lines += [f"根据截至 {latest[:16].replace('T', ' ')} UTC 的任务和记忆自动生成，请勿手改。下方正文可能更早。", "",
+                      " · ".join(f"{label} {len(groups[status])}" for status, label in STATUS_LABELS.items())]
+        else:
+            lines.append("还没有任务和记忆。写入记录后，这里会自动更新。")
+        active = [row for status in STATUS_LABELS if status != "done" for row in groups[status]]
+        if active:
+            lines.append("")
+        for row in active[:MAX_OVERVIEW_OPEN_TASKS]:
+            line = (f"- **{one_line(row['title'], 120)}**（{STATUS_LABELS[row['status']]}，`{row['id']}`）"
+                    f"{one_line(row['recent'][-1]['summary'], 240)}")
+            lines.append(line + (f" 下一步：{one_line(row['next'], 160)}" if row["next"] else ""))
+        if len(active) > MAX_OVERVIEW_OPEN_TASKS:
+            lines.append(f"- 另有 {len(active) - MAX_OVERVIEW_OPEN_TASKS} 项未完成，见 `history-todo/status.json`。")
+        done = [(row["title"], row["updated_at"], row["recent"][-1]["summary"])
+                for row in groups["done"][:MAX_OVERVIEW_DONE_TASKS]]
+        notes = [(row["title"], row.get("created_at", ""), "") for row in memories[:MAX_OVERVIEW_MEMORIES]]
+        for heading, rows in (("最近完成", done), ("最近的记忆", notes)):
+            if rows:
+                lines += ["", heading, ""]
+                lines += [f"- {one_line(title, 160)}（{at[:10]}）{one_line(summary, 200)}" for title, at, summary in rows]
+        return "\n".join([*lines, STATUS_END]) + "\n\n"
+
+    def project_overview(self):
+        # The ledger is already saved, so an unusable overview must not block publication. Doctor reports it.
+        try:
+            marker, prose = self.read_overview()
+        except (OSError, ValueError):
+            return
+        heading = re.search(r"^## ", prose, re.M)
+        at = heading.start() if heading else len(prose)
+        text = (marker[0] if marker else "") + prose[:at] + self.status_section() + prose[at:]
+        path = self.file(OVERVIEW)
+        if path.read_bytes() != text.encode("utf-8"):
+            atomic_text(path, text)
 
     def project_views(self):
         tasks, sessions = [], {}
@@ -866,7 +1164,7 @@ class Workspace:
             write_json(self.file("memory_index", f"{memory['id']}.json"), metadata)
         if task_id is None:
             return
-        session_record = {key: value for key, value in record.items() if key != "state"}
+        session_record = {key: value for key, value in record.items() if key not in {"state", "overview"}}
         write_json(
             self.file("task", task_id, "sessions", record["session_key"], f"{record['revision']:08d}.json"),
             session_record,
@@ -899,6 +1197,9 @@ class Workspace:
         if record["task_id"] is not None:
             self.project_views()
         self.project_memory()
+        if record.get("overview"):
+            self.apply_overview(record["overview"])
+        self.project_overview()
         write_json(self.file("_runtime", "checkpoint.json"), {"sequence": sequence})
 
     def recorded_update(self, turn_id):
@@ -936,18 +1237,63 @@ class Workspace:
                 raise ValueError("Recording is not enabled for this turn")
             session_path = self.file("_runtime", "sessions", f"{turn['session_key']}.json")
             previous = read_json(session_path) if session_path.is_file() else {}
-            written = self.recorded_update(turn_id)
-            if written is not None:
-                self.finish_turn(turn_path, turn, session_path, previous, "applied", written["task_id"])
+            # A turn can record several tasks. Each distinct update is written once.
+            key = digest(json.dumps(delta, ensure_ascii=False, sort_keys=True))
+            written = [record for record in self.records_since(turn.get("base_sequence", 0))
+                       if record.get("turn_id", record["id"]) == turn_id]
+            task_id = next((record["task_id"] for record in reversed(written) if record["task_id"]), None)
+            if any(record.get("update_key", key) == key for record in written):
+                self.finish_turn(turn_path, turn, session_path, previous, "applied", task_id)
                 return "replayed"
-            if turn["stage"] != "submitted" or previous.get("id") != turn_id:
+            if turn["stage"] not in {"submitted", "applied"} or previous.get("id") != turn_id:
                 raise ValueError("Recording turn is no longer current")
-            record = self.prepare_delta(turn, delta)
-            if record is None or record == "conflict":
-                return record or "no_change"
-            self.commit_update(record)
-            self.finish_turn(turn_path, turn, session_path, previous, "applied", record["task_id"])
+            event_id = digest(turn_id, key) if written else turn_id
+            record = self.prepare_delta({**turn, "id": event_id, "turn_id": turn_id}, delta)
+            if record is None:
+                write_json(turn_path, {**turn, "reviewed": True})
+                return "no_change"
+            if record == "conflict":
+                return "conflict"
+            self.commit_update({**record, "turn_id": turn_id, "update_key": key})
+            self.finish_turn(turn_path, turn, session_path, previous, "applied", record["task_id"] or task_id)
             return "applied"
+
+    def note_failure(self, turn_id, reason, cwd):
+        """Remember a failed write on the session's current turn so its Stop hook can ask once more."""
+        if not TURN_REFERENCE.fullmatch(turn_id) or not self.owns_cwd(cwd.resolve()):
+            return
+        with self.lock():
+            path = self.file("_runtime", "turns", f"{turn_id}.json")
+            if not path.is_file():
+                return
+            session_path = self.file("_runtime", "sessions", f"{read_json(path)['session_key']}.json")
+            current = read_json(session_path).get("id") if session_path.is_file() else None
+            path = self.file("_runtime", "turns", f"{current}.json")
+            if current and path.is_file():
+                turn = read_json(path)
+                if turn["stage"] == "submitted":
+                    write_json(path, {**turn, "record_error": clip(reason, 300)})
+
+    def open_work_start(self, turn_id):
+        """A message sent mid-work opens another turn, so carry over when unfinished work began."""
+        path = self.file("_runtime", "turns", f"{turn_id}.json")
+        if not turn_id or not path.is_file():
+            return None
+        turn = read_json(path)
+        if turn["stage"] != "submitted" or turn.get("stopped") or turn.get("reviewed"):
+            return None
+        return turn.get("work_started_at")
+
+    def review_reminder(self, turn, payload):
+        if turn.get("reminded") or turn.get("reviewed") or payload.get("stop_hook_active"):
+            return ""
+        if turn.get("record_error"):
+            reason = f"the last write failed ({turn['record_error']})"
+        elif changed_files(payload.get("transcript_path"), turn.get("work_started_at", turn["at"])):
+            reason = "files changed"
+        else:
+            return ""
+        return REVIEW_GUIDANCE.format(reason=reason, turn=turn["id"])
 
     def hook(self, client, payload):
         cwd = Path(payload["cwd"]).resolve()
@@ -961,15 +1307,16 @@ class Workspace:
             self.file("_runtime", "turn_refs", f"{digest(session_key, native_turn)}.json")
             if native_turn else session_path
         )
-        context, detail = "", {}
+        context, detail, reminder = "", {}, ""
         with self.lock():
             previous = read_json(session_path) if session_path.exists() else {}
             last_task = previous.get("last_task_id", previous.get("task_id"))
             turn = {}
             if event == "SessionStart":
                 context = "Workspace Agent loads the relevant project records when you submit a request."
-                if self.file("OVERVIEW.md").is_file():
-                    context += f" The sourced project overview is available at {self.agent.name}/OVERVIEW.md."
+                if self.file(OVERVIEW).is_file():
+                    context += (f" The project overview is available at {self.agent.name}/{OVERVIEW}. Its generated "
+                                "status section follows the latest records. Other sections may be older.")
             elif event == "UserPromptSubmit":
                 raw_query = payload.get("prompt") or ""
                 prompt_id = payload.get("message_id")
@@ -988,10 +1335,14 @@ class Workspace:
                                and previous.get("id") == turn["previous_turn_id"])
                 else:
                     snapshot, considered = self.prompt_context(prompt_text(raw_query), last_task, session_key, turn_id)
+                    submitted_at = now()
                     turn = {
                         "id": turn_id, "client": client, "session_key": session_key, "session_id": session_id,
                         "task_id": snapshot["task_id"], "base_revision": snapshot["revision"],
-                        "stage": "submitted", "writeback": "tool", "at": now(), "previous_turn_id": previous.get("id"),
+                        "base_sequence": self.checkpoint(),
+                        "stage": "submitted", "writeback": "tool", "at": submitted_at,
+                        "work_started_at": self.open_work_start(previous.get("id")) or submitted_at,
+                        "previous_turn_id": previous.get("id"),
                         "prompt_snapshot": snapshot,
                     }
                     write_json(turn_path, turn)
@@ -1030,9 +1381,16 @@ class Workspace:
                             except ValueError as exc:
                                 outcome = "rejected"
                                 detail["error"] = str(exc)
+                        if private and event == "Stop" and outcome == "no_change":
+                            reminder = self.review_reminder(turn, payload)
+                        if reminder:
+                            outcome = "reminded"
+                            write_json(turn_path, {**turn, "reminded": True})
                         # A delayed Stop without a native ID can point at a later tool-recording turn.
-                        if native_turn or not private:
+                        elif native_turn or not private:
                             self.finish_turn(turn_path, turn, session_path, previous, outcome, task_id)
+                        elif event == "Stop":
+                            write_json(turn_path, {**turn, "stopped": True})
                     elif turn.get("writeback") != "tool":
                         detail["duplicate"] = True
                     detail["outcome"] = outcome
@@ -1048,8 +1406,10 @@ class Workspace:
             }
             with self.file("_runtime", "hooks.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json_text(record) + "\n")
-        if context:
-            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        if reminder and client == "codex":
+            return {"decision": "block", "reason": reminder}
+        if context or reminder:
+            return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context or reminder}}
         if detail.get("outcome") in {"rejected", "conflict"}:
             reason = detail.get("error") or "Task changed in another session"
             return {"systemMessage": f"Workspace Agent: {reason}. Progress was not applied."}
@@ -1110,6 +1470,7 @@ def main():
         if name != "candidates":
             query.add_argument("--picks", nargs="*", required=name == "prepare-selection")
     args = parser.parse_args()
+    workspace = None
     try:
         workspace = Workspace(args.workspace or locate_workspace(Path.cwd()))
         if args.command == "hook":
@@ -1120,6 +1481,13 @@ def main():
                 raise ValueError(f"Update must fit in {MAX_UPDATE_BYTES} UTF-8 bytes")
             delta = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
             response = {"outcome": workspace.record_update(args.turn_id, delta, Path.cwd())}
+            if response["outcome"] == "conflict":
+                current = workspace.task_progress(delta["task_id"])
+                response.update(current=current, action=(
+                    "Another session updated this task. Merge its progress with yours, then send the update again "
+                    f"with base_revision {current['revision']}."))
+                workspace.note_failure(args.turn_id, "the task changed in another session, so merge both and send it "
+                                       f"again with base_revision {current['revision']}", Path.cwd())
         else:
             if bool(args.client) != bool(args.session_id):
                 parser.error("--client and --session-id must be provided together")
@@ -1147,6 +1515,11 @@ def main():
                         write_json(path, {"signature": selection_signature(task_id, candidates), "picks": args.picks})
         print(json.dumps(response, ensure_ascii=False))
     except (InstallError, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        if args.command == "record" and workspace is not None:
+            try:
+                workspace.note_failure(args.turn_id, str(exc), Path.cwd())
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         if args.command != "hook":
             parser.exit(1, f"Workspace Agent: {exc}\n")
         print(json.dumps({"systemMessage": f"Workspace Agent could not process the hook: {type(exc).__name__}"}))
