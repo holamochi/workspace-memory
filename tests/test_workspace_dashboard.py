@@ -6,19 +6,22 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "scripts"
-ASSETS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "assets"
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-memory" / "scripts"
+ASSETS = Path(__file__).resolve().parents[1] / "skills" / "workspace-memory" / "assets"
 sys.path.insert(0, str(SCRIPTS))
 
 from workspace_agent import Workspace, write_json
 import workspace_dashboard as dashboard
+from workspace_start import probe
 
 INSTALLER = SCRIPTS / "install_workspace.py"
 CONTROL = SCRIPTS / "workspace_control.py"
@@ -161,12 +164,91 @@ class WorkspaceDashboardTests(DashboardTestBase):
         before = snapshot_tree(self.root)
 
         server = self.start_server()
-        for url in ("/", "/api/overview", "/api/tasks", f"/api/tasks/{task_id}", "/api/archives"):
-            status, _, _ = self.request(server, "GET", url)
-            self.assertEqual(status, 200, url)
+        with patch.object(Workspace, "lock", side_effect=AssertionError("Read took a workspace lock")):
+            self.assertEqual(probe(self.docs, task_id)["task_id"], task_id)
+            for url in ("/", "/api/overview", "/api/tasks", f"/api/tasks/{task_id}", "/api/archives"):
+                status, _, _ = self.request(server, "GET", url)
+                self.assertEqual(status, 200, url)
 
         self.assertFalse(lock_file.exists())
         self.assertEqual(before, snapshot_tree(self.root))
+
+    def test_startup_and_dashboard_preserve_client_order_and_read_scope(self):
+        store = self.install_workspace()
+        manifest_path = self.root / ".workspace-agent/install.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["clients"] = {name: manifest["clients"][name] for name in ("codex", "claude")}
+        write_json(manifest_path, manifest)
+        service = dashboard.DashboardService(self.root)
+
+        self.assertEqual(probe(self.docs, None)["clients"], ["codex", "claude"])
+        self.assertEqual(service.get_overview()["clients"], ["claude", "codex"])
+
+        store.file("path_index").rmdir()
+        self.assertEqual(probe(self.docs, "inventory")["status"], "available")
+        self.assertEqual(service.get_overview()["workspace_state"], "damaged")
+
+        store.file("path_index").mkdir()
+        store.file("task_abstract/tasks.json").write_text("invalid JSON\n", encoding="utf-8")
+        self.assertEqual(probe(self.docs, None)["status"], "available")
+        self.assertEqual(probe(self.docs, "inventory")["status"], "damaged")
+        self.assertEqual(service.get_overview()["workspace_state"], "damaged")
+
+    def test_damaged_nested_legacy_entries_stop_startup_and_dashboard(self):
+        store = self.install_workspace()
+        linked = self.docs / "linked"
+        linked.mkdir()
+        (linked / "AGENT").symlink_to(store.agent, target_is_directory=True)
+        partial = self.docs / "partial"
+        (partial / "AGENT/task_abstract").mkdir(parents=True)
+        (partial / "AGENT/memory_index").symlink_to(self.tmp / "missing", target_is_directory=True)
+
+        for root in (linked, partial):
+            with self.subTest(project=root.name):
+                source = root / "src"
+                source.mkdir()
+                result = probe(source, None)
+                self.assertEqual(result["workspace"], str(root.resolve()))
+                self.assertEqual(result["status"], "damaged")
+                self.assertEqual(dashboard.DashboardService(root).get_overview()["workspace_state"], "damaged")
+        self.assertIn("real directory", probe(linked, None)["detail"])
+
+    def test_legacy_reparse_point_is_detected_without_reading_children(self):
+        self.install_workspace()
+        root = self.docs / "junction"
+        source = root / "src"
+        source.mkdir(parents=True)
+        legacy = root.resolve() / "AGENT"
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == legacy:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            if legacy in path.parents:
+                self.fail(f"Inspected a record under the reparse point: {path}")
+            return original_lstat(path)
+
+        with patch.object(Path, "lstat", lstat):
+            result = probe(source, None)
+            self.assertEqual(result["workspace"], str(root.resolve()))
+            self.assertEqual(result["status"], "damaged")
+            self.assertIn("reparse point", result["detail"])
+            self.assertEqual(dashboard.DashboardService(root.resolve()).get_overview()["workspace_state"], "damaged")
+
+    def test_registration_size_is_bounded_and_api_redacts_record_path(self):
+        self.install_workspace()
+        manifest = self.root / ".workspace-agent/install.json"
+        manifest.write_bytes(manifest.read_bytes().ljust(dashboard.MAX_METADATA_BYTES + 1))
+        result = probe(self.docs, None)
+        self.assertEqual(result["status"], "damaged")
+        self.assertIn("read limit", result["detail"])
+        self.assertIn(str(manifest.resolve()), result["detail"])
+
+        server = self.start_server()
+        status, _, raw = self.request(server, "GET", "/api/tasks")
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(raw)["error"], "workspace_damaged")
+        self.assertNotIn(str(manifest.resolve()), raw.decode("utf-8"))
 
     def test_overview_denominator_excludes_to_verify_and_archives(self):
         store = self.install_workspace()
@@ -238,7 +320,7 @@ class WorkspaceDashboardTests(DashboardTestBase):
                 opened_task_states.append(text)
             return real_open(path, *args, **kwargs)
 
-        with patch("workspace_dashboard.os.open", side_effect=tracking_open):
+        with patch.object(os, "open", side_effect=tracking_open):
             st, _, raw = self.request(server, "GET", "/api/overview")
             self.assertEqual(st, 200)
             self.assertEqual(json.loads(raw)["summary"]["total"], 3002)

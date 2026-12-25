@@ -4,17 +4,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
-import os
 from pathlib import Path
 import re
 import secrets
-import stat
 import sys
 import threading
 from urllib.parse import parse_qs, unquote, urlparse
@@ -30,16 +27,28 @@ if str(SCRIPT_DIR) not in sys.path:
 import install_workspace as installer
 from workspace_agent import (
     MAX_UPDATE_BYTES,
-    RUN_ESTIMATE_KINDS,
-    RUN_ESTIMATE_UNITS,
+    RUN_ESTIMATE_INPUTS,
     STATES,
     Workspace,
     clip,
     digest,
+    estimate_timestamp,
+    estimate_window,
     local_path,
     text_field,
 )
 from workspace_diagnostics import ARCHIVE_NAME
+from workspace_records import (
+    ARCHIVE_DIR,
+    MAX_DETAIL_BYTES,
+    MAX_METADATA_BYTES,
+    RUNTIME_DIR,
+    check_lookup_indexes,
+    has_workspace_entries,
+    read_record_json,
+    read_registration,
+    real_directory,
+)
 
 
 LOOPBACK_HOST = "127.0.0.1"
@@ -48,15 +57,12 @@ ASSET_PATH = SCRIPT_DIR.parent / "assets" / "workspace_dashboard.html"
 
 TASK_ID_RE = re.compile(r"T-[0-9A-F]{12}\Z")
 PATH_ID_RE = re.compile(r"P-[0-9A-F]{12}\Z")
-MAX_METADATA_BYTES = 16 * 1024
-MAX_DETAIL_BYTES = 64 * 1024
 MAX_INDEX_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_SCAN = 100
 MAX_OVERVIEW_ACTIVE_RUNS = 8
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
-RUN_ESTIMATE_FIELDS = frozenset(("kind", "unit", "total", "start", "latest", "rate", "finish_at", "source"))
-RUN_ESTIMATE_POINT_FIELDS = frozenset(("at", "completed"))
+RUN_ESTIMATE_FIELDS = RUN_ESTIMATE_INPUTS | {"rate", "finish_at"}
 INCOMPLETE_STATES = frozenset(("todo", "in_progress", "waiting", "blocked"))
 STATUS_PRIORITY = {
     "in_progress": 0,
@@ -80,117 +86,13 @@ class ApiError(Exception):
         self.extra = extra or {}
 
 
-def _lstat_mode(path: Path) -> int | None:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        raise installer.InstallError("Unsupported reparse point")
-    return info.st_mode
-
-
-def _is_real_dir(path: Path) -> bool:
-    mode = _lstat_mode(path)
-    if mode is None:
-        return False
-    if not stat.S_ISDIR(mode):
-        raise installer.InstallError("Expected a real directory")
-    return True
-
-
-def _ensure_regular_under(path: Path, root: Path) -> bool:
-    try:
-        relative = path.relative_to(root)
-    except ValueError as exc:
-        raise installer.InstallError("Path escapes workspace boundary") from exc
-    if ".." in relative.parts:
-        raise installer.InstallError("Path traversal rejected")
-    for parent in reversed(relative.parents):
-        if parent == Path("."):
-            continue
-        if not _is_real_dir(root / parent):
-            return False
-    mode = _lstat_mode(path)
-    if mode is None:
-        return False
-    if not stat.S_ISREG(mode):
-        raise installer.InstallError("Expected a regular file")
-    return True
-
-
-@contextmanager
-def _open_regular(path: Path, root: Path):
-    if not _ensure_regular_under(path, root):
-        raise FileNotFoundError("Missing workspace record")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(path, flags)
-    try:
-        with os.fdopen(fd, "rb") as stream:
-            fd = -1
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise installer.InstallError("Expected a regular file")
-            yield stream
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-def _read_safe_json(path: Path, root: Path, expected: type, limit: int):
-    with _open_regular(path, root) as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise installer.InstallError("Record exceeds read size limit")
-    return installer.read_json(path, installer.File(data, 0), expected)
-
-
-def _legacy_present(root: Path) -> bool:
-    legacy = root / installer.LEGACY_DATA_DIR
-    mode = _lstat_mode(legacy)
-    if mode is None or not stat.S_ISDIR(mode):
-        return False
-    marker = legacy / "workspace.json"
-    if _lstat_mode(marker) is not None:
-        return True
-    ta = _lstat_mode(legacy / "task_abstract")
-    mi = _lstat_mode(legacy / "memory_index")
-    return (ta is not None and stat.S_ISDIR(ta)) and (mi is not None and stat.S_ISDIR(mi))
-
-
-def _validate_managed_root(root: Path) -> tuple[Path, str, list[str]]:
-    has_current = _is_real_dir(root / installer.DATA_DIR)
-    has_legacy = _legacy_present(root)
-    if has_current and has_legacy:
-        raise installer.InstallError("Both workspace data layouts exist")
-    if not has_current and not has_legacy:
-        raise installer.InstallError("Missing workspace data directory")
-    data_dir = root / (installer.LEGACY_DATA_DIR if has_legacy else installer.DATA_DIR)
-    manifest_path = root / ".workspace-agent" / "install.json"
-    version_path = data_dir / "workspace.json"
-    manifest = _read_safe_json(manifest_path, root, dict, MAX_METADATA_BYTES)
-    version = _read_safe_json(version_path, root, dict, MAX_METADATA_BYTES)
-    ws_id = installer.workspace_id(manifest, manifest_path)
-    if ws_id != installer.workspace_id(version, version_path):
-        raise installer.InstallError("Workspace registration mismatch")
-    clients = manifest.get("clients")
-    bundle = manifest.get("bundle")
-    if not isinstance(clients, dict) or clients.keys() - installer.CLIENTS.keys() or any(
-        not isinstance(value, dict) or not isinstance(value.get("command"), str) or not value["command"].strip()
-        for value in clients.values()
-    ):
-        raise installer.InstallError("Invalid client configuration")
-    if not isinstance(bundle, dict) or bundle.keys() != set(installer.BUNDLE) or any(
-        not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
-        for value in bundle.values()
-    ):
-        raise installer.InstallError("Invalid bundle metadata")
+def _validate_managed_root(root: Path) -> tuple[Path, dict]:
+    data_dir, manifest = read_registration(root)
     for required_dir in installer.AGENT_DIRS:
-        if not _is_real_dir(data_dir / required_dir):
+        if not real_directory(data_dir / required_dir):
             raise installer.InstallError("Missing workspace directory")
-    for required_index in ("task_abstract/tasks.json", "memory_index/index.json"):
-        if not _ensure_regular_under(data_dir / required_index, root):
-            raise installer.InstallError("Missing workspace lookup index")
-    return data_dir, ws_id, sorted(clients.keys())
+    check_lookup_indexes(data_dir, root)
+    return data_dir, manifest
 
 
 def _parse_archive_time(name: str) -> str | None:
@@ -202,66 +104,23 @@ def _parse_archive_time(name: str) -> str | None:
         return None
 
 
-def _parse_utc_iso(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text or len(text) > 40:
-        return None
-    normalized = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    return dt if dt.utcoffset() == timedelta(0) else None
-
-
 def _validate_run_estimate(raw: object) -> dict | None:
     if not isinstance(raw, dict) or raw.keys() != RUN_ESTIMATE_FIELDS:
         return None
-    kind = raw.get("kind")
-    unit = raw.get("unit")
-    total = raw.get("total")
-    start = raw.get("start")
-    latest = raw.get("latest")
-    rate = raw.get("rate")
-    if kind not in RUN_ESTIMATE_KINDS or unit not in RUN_ESTIMATE_UNITS:
-        return None
-    if type(total) is not int or not 0 < total < 2**53:
-        return None
-    if not isinstance(start, dict) or start.keys() != RUN_ESTIMATE_POINT_FIELDS:
-        return None
-    if not isinstance(latest, dict) or latest.keys() != RUN_ESTIMATE_POINT_FIELDS:
-        return None
-    start_completed = start.get("completed")
-    latest_completed = latest.get("completed")
-    if type(start_completed) is not int or type(latest_completed) is not int:
-        return None
-    if not 0 <= start_completed < latest_completed < total:
-        return None
-    start_dt = _parse_utc_iso(start.get("at"))
-    latest_dt = _parse_utc_iso(latest.get("at"))
-    finish_dt = _parse_utc_iso(raw.get("finish_at"))
-    if start_dt is None or latest_dt is None or finish_dt is None:
-        return None
-    if latest_dt <= start_dt or finish_dt <= latest_dt:
-        return None
-    if type(rate) not in (int, float) or rate <= 0:
-        return None
     try:
-        if not math.isfinite(rate):
+        start_at, start_completed, latest_at, latest_completed = estimate_window(raw, stored=True)
+        finish_at = estimate_timestamp(raw["finish_at"], stored=True)
+        rate = raw["rate"]
+        if finish_at <= latest_at or type(rate) not in (int, float) or rate <= 0 or not math.isfinite(rate):
             return None
-        text_field(raw.get("source"), "run_estimate source", 250, True)
+        text_field(raw["source"], "run_estimate source", 250, True)
     except (OverflowError, ValueError):
         return None
     return {
-        "kind": kind,
-        "unit": unit,
-        "total": total,
-        "start": {"at": start_dt.isoformat(), "completed": start_completed},
-        "latest": {"at": latest_dt.isoformat(), "completed": latest_completed},
-        "rate": rate,
-        "finish_at": finish_dt.isoformat(),
+        "kind": raw["kind"], "unit": raw["unit"], "total": raw["total"],
+        "start": {"at": start_at.isoformat(), "completed": start_completed},
+        "latest": {"at": latest_at.isoformat(), "completed": latest_completed},
+        "rate": rate, "finish_at": finish_at.isoformat(),
     }
 
 
@@ -328,9 +187,10 @@ def _summarize_active_runs(rows: list[dict]) -> dict:
 
 def _read_to_verify_count(data_dir: Path, base_root: Path) -> int:
     path = data_dir / "history-todo" / "to-verify.json"
-    if _lstat_mode(path) is None:
+    try:
+        rows = read_record_json(path, base_root, list, MAX_INDEX_BYTES)
+    except FileNotFoundError:
         return 0
-    rows = _read_safe_json(path, base_root, list, MAX_INDEX_BYTES)
     return sum(1 for row in rows if isinstance(row, dict) and row.get("status") == "to_verify")
 
 
@@ -418,7 +278,7 @@ def _read_task_detail(
     if not TASK_ID_RE.fullmatch(task_id):
         raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_task_id", "任务标识无效")
     rows = _normalize_index_rows(
-        _read_safe_json(data_dir / "task_abstract" / "tasks.json", base_root, list, MAX_INDEX_BYTES),
+        read_record_json(data_dir / "task_abstract" / "tasks.json", base_root, list, MAX_INDEX_BYTES),
         include_run_estimate=False,
     )
     if not any(row["id"] == task_id for row in rows):
@@ -426,7 +286,7 @@ def _read_task_detail(
 
     state_path = data_dir / "task" / task_id / "state.json"
     try:
-        state = _read_safe_json(state_path, base_root, dict, MAX_DETAIL_BYTES)
+        state = read_record_json(state_path, base_root, dict, MAX_DETAIL_BYTES)
     except FileNotFoundError as exc:
         raise ApiError(HTTPStatus.NOT_FOUND, "task_not_found", "任务详情文件不存在") from exc
     except SAFE_ERRORS as exc:
@@ -458,10 +318,8 @@ def _read_task_detail(
             if not isinstance(path_id, str) or not PATH_ID_RE.fullmatch(path_id):
                 continue
             path_file = data_dir / "path_index" / f"{path_id}.json"
-            if _lstat_mode(path_file) is None:
-                continue
             try:
-                record = _read_safe_json(path_file, base_root, dict, MAX_METADATA_BYTES)
+                record = read_record_json(path_file, base_root, dict, MAX_METADATA_BYTES)
             except SAFE_ERRORS:
                 continue
             kind = record.get("kind")
@@ -512,15 +370,15 @@ class DashboardService:
         self.write_lock = threading.Lock()
 
     def _scan_archives(self) -> dict:
-        archive_parent = self.root / ".workspace-agent-archives"
-        mode = _lstat_mode(archive_parent)
-        if mode is None:
-            return {"state": "none", "valid": [], "invalid": []}
-        if not stat.S_ISDIR(mode):
+        archive_parent = self.root / ARCHIVE_DIR
+        try:
+            if not real_directory(self.root) or not real_directory(archive_parent):
+                return {"state": "none", "valid": [], "invalid": []}
+        except SAFE_ERRORS:
             return {
                 "state": "invalid",
                 "valid": [],
-                "invalid": [{"name": ".workspace-agent-archives", "reason": "归档目录不是有效文件夹"}],
+                "invalid": [{"name": ARCHIVE_DIR, "reason": "归档目录不是有效文件夹"}],
             }
 
         valid = []
@@ -550,14 +408,12 @@ class DashboardService:
         return {"state": state, "valid": valid, "invalid": invalid}
 
     def _inspect_active(self) -> dict:
-        has_data = _lstat_mode(self.root / installer.DATA_DIR) is not None
-        has_runtime = _lstat_mode(self.root / ".workspace-agent") is not None
-        has_legacy = _legacy_present(self.root)
-        if not has_data and not has_runtime and not has_legacy:
-            return {"state": "missing", "data_dir": None, "clients": [], "notice": ""}
         try:
-            data_dir, _ws_id, clients = _validate_managed_root(self.root)
-            raw_rows = _read_safe_json(data_dir / "task_abstract" / "tasks.json", self.root, list, MAX_INDEX_BYTES)
+            if not real_directory(self.root) or not has_workspace_entries(self.root):
+                return {"state": "missing", "data_dir": None, "clients": [], "notice": ""}
+            data_dir, manifest = _validate_managed_root(self.root)
+            clients = sorted(manifest["clients"])
+            raw_rows = read_record_json(data_dir / "task_abstract" / "tasks.json", self.root, list, MAX_INDEX_BYTES)
             rows = _normalize_index_rows(raw_rows)
             to_verify = _read_to_verify_count(data_dir, self.root)
         except SAFE_ERRORS:
@@ -671,10 +527,10 @@ class DashboardService:
 
         with self.write_lock:
             try:
-                data_dir, ws_id, clients = _validate_managed_root(self.root)
+                data_dir, manifest = _validate_managed_root(self.root)
             except SAFE_ERRORS as exc:
                 raise ApiError(HTTPStatus.CONFLICT, "workspace_damaged", "工作区校验未通过，无法保存修改") from exc
-            if not clients:
+            if not manifest["clients"]:
                 raise ApiError(HTTPStatus.FORBIDDEN, "workspace_detached", "当前工作区钩子已停用，仅支持只读查看")
 
             store = Workspace(self.root)
@@ -683,22 +539,23 @@ class DashboardService:
 
             with store.lock():
                 try:
-                    locked_dir, locked_id, locked_clients = _validate_managed_root(self.root)
+                    locked_dir, locked_manifest = _validate_managed_root(self.root)
                 except SAFE_ERRORS as exc:
                     raise ApiError(HTTPStatus.CONFLICT, "workspace_damaged", "工作区校验未通过，无法保存修改") from exc
-                if locked_dir != data_dir or ws_id != locked_id or store.workspace_id != locked_id:
+                locked_id = locked_manifest["workspace_id"]
+                if locked_dir != data_dir or manifest["workspace_id"] != locked_id or store.workspace_id != locked_id:
                     raise ApiError(HTTPStatus.CONFLICT, "workspace_changed", "工作区已变化，请刷新页面重试")
-                if not locked_clients:
+                if not locked_manifest["clients"]:
                     raise ApiError(HTTPStatus.FORBIDDEN, "workspace_detached", "当前工作区钩子已停用，仅支持只读查看")
 
-                raw_rows = _read_safe_json(store.file("task_abstract", "tasks.json"), self.root, list, MAX_INDEX_BYTES)
+                raw_rows = read_record_json(store.file("task_abstract", "tasks.json"), self.root, list, MAX_INDEX_BYTES)
                 rows = _normalize_index_rows(raw_rows)
                 if not any(row["id"] == task_id for row in rows):
                     raise ApiError(HTTPStatus.NOT_FOUND, "task_not_found", "未找到对应的正式任务")
 
                 state_path = store.task_file(task_id)
                 try:
-                    current_state = _read_safe_json(state_path, self.root, dict, MAX_DETAIL_BYTES)
+                    current_state = read_record_json(state_path, self.root, dict, MAX_DETAIL_BYTES)
                 except FileNotFoundError as exc:
                     raise ApiError(HTTPStatus.NOT_FOUND, "task_not_found", "任务详情文件不存在") from exc
                 except SAFE_ERRORS as exc:
@@ -809,23 +666,20 @@ class DashboardService:
     def _resolve_valid_archive(self, archive_name: str) -> tuple[Path, Path, list[dict], int]:
         if not ARCHIVE_NAME.fullmatch(archive_name):
             raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_archive", "归档快照名称无效")
-        archive_parent = self.root / ".workspace-agent-archives"
+        archive_parent = self.root / ARCHIVE_DIR
         try:
-            if not _is_real_dir(archive_parent):
+            if not real_directory(self.root) or not real_directory(archive_parent):
                 raise ApiError(HTTPStatus.NOT_FOUND, "archive_not_found", "未找到归档目录")
             archive_root = archive_parent / archive_name
-            if not _is_real_dir(archive_root):
+            if not real_directory(archive_root):
                 raise ApiError(HTTPStatus.NOT_FOUND, "archive_not_found", "未找到对应的归档快照")
-            data_dir, _ws_id, clients = _validate_managed_root(archive_root)
-            if clients:
+            data_dir, manifest = _validate_managed_root(archive_root)
+            if manifest["clients"]:
                 raise ApiError(HTTPStatus.FORBIDDEN, "archive_not_detached", "该归档未处于已分离状态，禁止读取")
             plan = installer.Plan(archive_root)
-            manifest = _read_safe_json(
-                archive_root / ".workspace-agent" / "install.json", archive_root, dict, MAX_METADATA_BYTES
-            )
-            installer.check_bundle(plan, archive_root / ".workspace-agent", manifest["bundle"], fresh=False, doctor=True)
+            installer.check_bundle(plan, archive_root / RUNTIME_DIR, manifest["bundle"], fresh=False, doctor=True)
             installer.check_workspace(plan, data_dir / "workspace.json", manifest, fresh=False, doctor=True)
-            raw_rows = _read_safe_json(data_dir / "task_abstract" / "tasks.json", archive_root, list, MAX_INDEX_BYTES)
+            raw_rows = read_record_json(data_dir / "task_abstract" / "tasks.json", archive_root, list, MAX_INDEX_BYTES)
             return archive_root, data_dir, _normalize_index_rows(raw_rows, include_run_estimate=False), _read_to_verify_count(data_dir, archive_root)
         except ApiError:
             raise

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-agent" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "workspace-memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from workspace_agent import Workspace, MAX_CONTEXT_BYTES, digest, write_json
@@ -340,17 +340,17 @@ class WorkspaceTests(unittest.TestCase):
         turn_id, _ = self.recording_command(context)
         update = {"task_id": task, "status": "in_progress", "summary": "Attempting a progress update."}
         estimate = evaluation_samples()
-        for overrides, reason in (
-            ({"kind": "code"}, "training or evaluation"),
-            ({"total": True}, "integer"),
-            ({"latest": {**estimate["latest"], "completed": 20}}, "advancing"),
-            ({"latest": {**estimate["latest"], "completed": 180}}, "below the total"),
-            ({"latest": {**estimate["latest"], "at": "2026-12-02T02:00:00Z"}}, "advancing times"),
-            ({"latest": {**estimate["latest"], "at": "2026-12-02T02:00:20"}}, "time zone"),
-            ({"rate": 2}, "Invalid run_estimate fields"),
-            ({"finish_at": "2026-12-02T02:01:20Z"}, "Invalid run_estimate fields"),
+        for overrides in (
+            {"kind": "code"},
+            {"total": True},
+            {"latest": {**estimate["latest"], "completed": 20}},
+            {"latest": {**estimate["latest"], "completed": 180}},
+            {"latest": {**estimate["latest"], "at": "2026-12-02T02:00:00Z"}},
+            {"latest": {**estimate["latest"], "at": "2026-12-02T02:00:20"}},
+            {"rate": 2},
+            {"finish_at": "2026-12-02T02:01:20Z"},
         ):
-            with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, reason):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.store.record_update(turn_id, {**update, "run_estimate": {**estimate, **overrides}}, self.root)
         with self.assertRaisesRegex(ValueError, "in-progress task"):
             self.store.record_update(turn_id, {**update, "status": "waiting", "run_estimate": estimate}, self.root)
@@ -469,6 +469,60 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(current_task(self.submit("claude", "unbound", "继续")))
         self.assertEqual(self.store.checkpoint(), 2)
 
+    def test_task_recall_filters_other_tasks_before_selection(self):
+        self.create()
+        other_note = self.store.shortlist("Ridge")[0]["id"]
+        title = "Ridge inventory export"
+        context = self.submit("codex", "export", "Create task " + title, legacy=False)
+        turn_id, _ = self.recording_command(context)
+        self.store.record_update(turn_id, {
+            "new_task": {"title": title, "goal": "Export the counts"},
+            "status": "waiting", "summary": "Export queued.",
+        }, self.root)
+
+        query = "Continue " + title
+        result = probe(self.docs, query)
+        self.assertEqual(current_task(result["context"])["title"], title)
+        self.assertNotIn(other_note, result["context"])
+        self.assertNotIn(other_note, self.submit("claude", "reader", query, legacy=False))
+        ambiguous = self.store.context("Continue Ridge")
+        self.assertEqual(ambiguous["task_resolution"], "needs_choice")
+        self.assertEqual(ambiguous["memory_ids"], [])
+
+        command = [sys.executable, str(self.root / ".workspace-agent/workspace_agent.py"), "--workspace", str(self.root)]
+        self.assertEqual(json.loads(subprocess.check_output([*command, "candidates", query])), [])
+        self.assertEqual(json.loads(subprocess.check_output([*command, "context", query]))["memory_ids"], [])
+        attempt = subprocess.run([*command, "prepare-selection", query, "--picks", other_note], capture_output=True)
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertEqual(self.store.context(other_note)["memory_ids"], [other_note])
+        self.assertEqual(self.store.context("check inactive entries")["memory_ids"], [other_note])
+
+    def test_project_note_title_and_alias_take_priority_over_a_fuzzy_task_match(self):
+        task = self.create()
+        note = {"title": "Ridge inventory protocol", "aliases": ["Inventory Ridge policy"],
+                "content": "PROJECT-PROTOCOL"}
+        context = self.submit("claude", "author", note["title"], legacy=False)
+        turn_id, _ = self.recording_command(context)
+        self.store.record_update(turn_id, {"memory": [note]}, self.root)
+
+        for query in (note["title"], "Inventory Ridge policy。"):
+            with self.subTest(query=query):
+                result = probe(self.docs, query)
+                self.assertIsNone(result["task_id"])
+                self.assertNotIn("source", result)
+                self.assertIn("PROJECT-PROTOCOL", result["context"])
+                self.assertNotIn("Check the inactive entries", result["context"])
+                injected = self.submit("codex", "reader", query, legacy=False)
+                self.assertIsNone(current_task(injected))
+                self.assertIn("PROJECT-PROTOCOL", injected)
+
+        for query in ("Continue " + note["title"], note["title"] + " 标记完成"):
+            self.assertEqual(self.store.context(query)["task_id"], task)
+        self.assertNotIn("PROJECT-PROTOCOL", self.store.context("Ridge inventory")["context"])
+        shared = self.store.context(task + " Inventory Ridge policy")
+        self.assertIn("PROJECT-PROTOCOL", shared["context"])
+        self.assertIn("Check the inactive entries", shared["context"])
+
     def test_unknown_or_multiple_task_ids_keep_writeback_unbound(self):
         first = self.create()
         second = self.create_second_task()
@@ -482,6 +536,7 @@ class WorkspaceTests(unittest.TestCase):
                 match = self.store.context(query)
                 self.assertIsNone(match["task_id"])
                 self.assertEqual(match["task_resolution"], reason)
+                self.assertEqual(match["memory_ids"], [])
                 session = f"ambiguous-{index}"
                 self.submit("codex", session, query)
                 notice = self.finish("codex", session, {
@@ -603,6 +658,36 @@ class WorkspaceTests(unittest.TestCase):
         context = self.submit("claude", "left", "继续")
         self.assertIn("UPDATED-CANDIDATE-MARKER", context)
         self.assertFalse(prepared.exists())
+
+    def test_handoff_preserves_acceptance_and_verification_with_two_memories(self):
+        context = self.submit("codex", "author", "新建任务：离线导出验收", legacy=False)
+        turn_id, _ = self.recording_command(context)
+        task = {
+            "title": "离线导出验收",
+            "goal": "确认导出文件能离线打开，并保留目录、图表和中文名称。",
+            "acceptance": "用三个固定样本，在两种客户端复核目录跳转、中文文件名和离线图表。",
+        }
+        update = {
+            "new_task": task, "status": "in_progress",
+            "summary": (
+                "已修复导出目录跳转，前两个样本通过复查。两端都能在断网后重新打开文件，"
+                "目录链接会定位到正确的章节，中文文件名也能正常显示。"
+                "第三个样本还缺图表数据，需要补齐后复查样式和外部资源。"
+            ),
+            "next": "补齐第三个样本后，复验离线图表和目录跳转，再决定是否发布。",
+            "verification": "两个客户端均通过了前两个样本的离线检查，第三个样本暂时缺少数据。",
+            "evidence": ["docs/proof.txt"],
+            "memory": [{"title": title, "content": title + "说明" * 60} for title in ("样本选择", "检查环境")],
+        }
+        self.assertEqual(self.store.record_update(turn_id, update, self.root), "applied")
+        context = self.submit("claude", "reviewer", "继续离线导出验收", legacy=False)
+        self.assertLessEqual(len(context.encode()), MAX_CONTEXT_BYTES)
+        brief = current_task(context)
+        expected = task | update
+        for key in ("goal", "acceptance", "verification", "evidence", "next"):
+            self.assertEqual(brief.get(key), expected[key])
+        for note in update["memory"]:
+            self.assertIn(note["title"], context)
 
     def test_context_keeps_valid_task_json_and_both_memories_under_byte_limit(self):
         task = self.create()

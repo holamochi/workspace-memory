@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -29,6 +30,7 @@ INITIAL_DATA = {
     "history-todo/status.json": {key: [] for key in ("todo", "in_progress", "waiting", "blocked", "done")},
 }
 BUNDLE = ("workspace_agent.py", "install_workspace.py")
+PORTABLE_ENTRY = ".codex/skills/workspace-agent/scripts/workspace_hook.py"
 SCHEMA_VERSION = 1
 README = """# 项目工作区
 
@@ -219,6 +221,11 @@ def workspace_id(value: dict, path: Path) -> str:
     return identifier
 
 
+def portable_command(identifier: str, client: str) -> str:
+    # Only HOME expands in the shell. The UUID and client come from validated registration metadata.
+    return f'/usr/bin/env python3 -I -S -B "$HOME/{PORTABLE_ENTRY}" {client} {identifier}'
+
+
 def command_parts(command: str, client: str) -> list[str]:
     try:
         parts = shlex.split(command)
@@ -252,7 +259,8 @@ def load_manifest(plan: Plan, path: Path, registration: Path) -> tuple[File | No
     for client, record in clients.items():
         if client not in CLIENTS or not isinstance(record, dict) or not isinstance(record.get("command"), str):
             raise InstallError(f"Invalid client ownership metadata in {path}")
-        command_parts(record["command"], client)
+        if record["command"] != portable_command(identifier, client):
+            command_parts(record["command"], client)
         for flag in ("created_settings", "created_hooks", "created_instructions", "added_separator"):
             if not isinstance(record.get(flag), bool):
                 raise InstallError(f"Invalid {client} ownership flag {flag} in {path}")
@@ -409,17 +417,30 @@ def update_instructions(
         plan.set(path, before, data + (newline if record["added_separator"] else b"") + block)
 
 
-def integrate(plan: Plan, client: str, identifier: str, record: dict, install: bool, data_directory: str) -> None:
+def hook_command(project: Path, client: str, identifier: str, old: str | None, mode: str | None) -> str:
+    portable = portable_command(identifier, client)
+    if mode == "portable" or (mode is None and old == portable):
+        entry = Path.home() / PORTABLE_ENTRY
+        if not entry.is_file() or not os.access(entry, os.R_OK):
+            raise InstallError(f"Install the portable Workspace Agent hook on this device: {entry}")
+        if not shutil.which("python3"):
+            raise InstallError("Portable hooks require python3 on PATH")
+        return portable
+    python = sys.executable
+    if old and old != portable:
+        parts = command_parts(old, client)
+        if parts[3] == str(project) and Path(parts[0]).is_file() and os.access(parts[0], os.X_OK):
+            python = parts[0]
+    return shlex.join((python, str(project / ".workspace-agent/workspace_agent.py"),
+                       "--workspace", str(project), "hook", client))
+
+
+def integrate(plan: Plan, client: str, identifier: str, record: dict, install: bool, data_directory: str,
+              *, hook_mode: str | None = None) -> None:
     settings, instructions, _ = CLIENTS[client]
     old_command = record.get("command")
     if install:
-        python = sys.executable
-        if old_command:
-            parts = command_parts(old_command, client)
-            if parts[3] == str(plan.project) and Path(parts[0]).is_file() and os.access(parts[0], os.X_OK):
-                python = parts[0]
-        record["command"] = shlex.join((python, str(plan.project / ".workspace-agent/workspace_agent.py"),
-                                       "--workspace", str(plan.project), "hook", client))
+        record["command"] = hook_command(plan.project, client, identifier, old_command, hook_mode)
         for flag in ("created_settings", "created_hooks", "created_instructions", "added_separator"):
             record.setdefault(flag, False)
         record.setdefault("created_events", [])
@@ -428,7 +449,7 @@ def integrate(plan: Plan, client: str, identifier: str, record: dict, install: b
                         install, data_directory)
 
 
-def manage(project: Path, action: str, requested_clients: list[str]) -> None:
+def manage(project: Path, action: str, requested_clients: list[str] | None, *, hook_mode: str | None = None) -> None:
     plan = Plan(project)
     agent = state_directory(project)
     registration = agent / "workspace.json"
@@ -453,8 +474,13 @@ def manage(project: Path, action: str, requested_clients: list[str]) -> None:
         raise InstallError(f"Workspace Agent is not initialized in {project}")
     check_workspace(plan, registration, manifest, fresh=before is None, doctor=doctor)
     check_bundle(plan, manifest_path.parent, manifest["bundle"], fresh=before is None, doctor=doctor)
+    shared = {name for name, row in clients.items() if row["command"] == portable_command(identifier, name)}
+    if requested_clients is None:
+        requested_clients = list(clients) if clients and (hook_mode or shared) else list(CLIENTS)
+    if shared and shared == clients.keys() and hook_mode is None:
+        hook_mode = "portable"
     for client in dict.fromkeys(clients if doctor else requested_clients):
-        integrate(plan, client, identifier, clients.setdefault(client, {}), True, agent.name)
+        integrate(plan, client, identifier, clients.setdefault(client, {}), True, agent.name, hook_mode=hook_mode)
     if doctor:
         if plan.changes:
             drift = ", ".join(str(path.relative_to(project)) for path in plan.changes)
@@ -471,6 +497,12 @@ def manage(project: Path, action: str, requested_clients: list[str]) -> None:
         print("Open the project in the client and review applicable project and hook trust prompts.")
 
 
+def add_hook_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--clients", nargs="+", choices=CLIENTS)
+    command.add_argument("--hook-mode", choices=("local", "portable"),
+                         help="Portable hooks use the skill in each user's home. Existing hooks keep their mode by default.")
+
+
 def main() -> int:
     import fcntl
 
@@ -480,7 +512,7 @@ def main() -> int:
         command = commands.add_parser(action)
         command.add_argument("project", type=Path)
         if action == "init":
-            command.add_argument("--clients", nargs="+", choices=CLIENTS, default=list(CLIENTS))
+            add_hook_options(command)
     args = parser.parse_args()
     try:
         target = args.project.expanduser().absolute()
@@ -492,7 +524,7 @@ def main() -> int:
         descriptor = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            manage(project, args.action, getattr(args, "clients", []))
+            manage(project, args.action, getattr(args, "clients", []), hook_mode=getattr(args, "hook_mode", None))
         finally:
             os.close(descriptor)
     except (InstallError, OSError, UnicodeError) as error:

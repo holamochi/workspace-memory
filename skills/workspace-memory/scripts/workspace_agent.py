@@ -25,6 +25,7 @@ from install_workspace import InstallError, has_registration, invalid_constant, 
 STATES = ("todo", "in_progress", "waiting", "blocked", "done")
 RUN_ESTIMATE_KINDS = ("training", "evaluation")
 RUN_ESTIMATE_UNITS = ("step", "sample", "batch")
+RUN_ESTIMATE_INPUTS = frozenset(("kind", "unit", "total", "start", "latest", "source"))
 MAX_CONTEXT_BYTES = 3000
 MAX_TASK_CHOICES = 3
 MAX_CANDIDATES = 8
@@ -59,24 +60,18 @@ STATUS_CHANGE = re.compile(
     r"(?:状态)?\s*[。.!！?？]*\s*$", re.I,
 )
 REPLY_GUIDANCE = (
-    "Workspace Agent (internal): Keep record IDs and checkpoint codes in lookup tools. Describe user-facing "
-    "options by purpose and confirmed differences. Base version comparisons on evidence. "
-    "Ask only about decisions that affect the requested work. Handle where to file the record yourself."
+    "Keep Workspace Agent IDs and writebacks internal. Ask only if choices affect work. "
+    "Compare options by purpose and verified differences."
 )
 WRITE_GUIDANCE = (
-    "After meaningful, verified progress, call `python3 .workspace-agent/workspace_agent.py record {turn}` "
-    "from the project root before replying. Pass one JSON object on stdin (e.g. a quoted heredoc). "
-    "Use task_id only if the bound task matches the actual work, or new_task (title, goal, optional acceptance "
-    "and aliases) for distinct new work. "
-    "Set status (todo|in_progress|waiting|blocked|done), summary, next, evidence (relative paths) and verification. "
-    "Optional paths and memory are arrays. Path entries accept path, purpose and host for absolute SSH paths. "
-    "Keep one-off results and progress in tasks. Put reusable decisions, methods or verified current facts in memory. "
-    "Search with `candidates` before adding memory, keep a stable title and pass supersedes for replaced notes. "
-    "For reusable facts with no clear task, submit only the memory array. "
-    "When starting or checking training/evaluation, verify log progress and follow run_estimate in the skill. "
-    "The final answer covers only the requested work and its verification. Record silently; keep any writeback "
-    "acknowledgment, filing decision or payload in tool activity. "
-    "Omit secrets and skip recording for examples and read-only answers."
+    "For verified progress run `python3 .workspace-agent/workspace_agent.py record {turn}` from project root "
+    "before replying. Skip examples and read-only answers. Omit secrets.\n"
+    "Send one JSON object on stdin. Use matching task_id or, for new unbound work, new_task(title,goal[,acceptance,aliases]). "
+    "Set status (todo|in_progress|waiting|blocked|done), summary, next, evidence (relative paths), verification. "
+    "Optional paths[] take path, purpose and host for absolute SSH paths.\n"
+    "Keep one-off results in tasks. For reusable decisions, methods or verified facts run `candidates` first. "
+    "Use memory[] with stable title, content and supersedes for replacements. If unassigned send only memory. "
+    "Check training/evaluation logs for run_estimate (workspace-agent/references/recording.md)."
 )
 
 
@@ -94,6 +89,10 @@ def prompt_text(value):
 
 def task_phrase(value):
     return " ".join(value.strip(" \t\r\n。.!！?？").casefold().split())
+
+
+def topic_names(row):
+    return (task_phrase(name) for name in (row["title"], *row.get("aliases", [])))
 
 
 def memory_replacements(value):
@@ -186,45 +185,55 @@ def fields(value, allowed, label):
     return value
 
 
-def estimate_sample(value):
+def estimate_timestamp(value, *, stored=False):
+    stamp = text_field(value, "run_estimate timestamp", 40, True)
+    if stamp.endswith("Z") or (stored and stamp.endswith("z")):
+        stamp = stamp[:-1] + "+00:00"
+    try:
+        at = datetime.fromisoformat(stamp)
+        offset = at.utcoffset()
+        if offset is not None and (not stored or offset == timedelta(0)):
+            return at.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError("run_estimate requires an ISO 8601 timestamp with a time zone")
+
+
+def estimate_sample(value, *, stored=False):
     sample = fields(value, ("at", "completed"), "run_estimate sample")
     completed = sample.get("completed")
     if type(completed) is not int:
         raise ValueError("run_estimate sample completed must be an integer")
-    stamp = text_field(sample.get("at"), "run_estimate sample at", 40, True)
-    if stamp.endswith("Z"):
-        stamp = stamp[:-1] + "+00:00"
-    try:
-        at = datetime.fromisoformat(stamp)
-        if at.utcoffset() is not None:
-            return at.astimezone(timezone.utc), completed
-    except (ValueError, OverflowError):
-        pass
-    raise ValueError("run_estimate sample at must be an ISO 8601 timestamp with a time zone")
+    return estimate_timestamp(sample.get("at"), stored=stored), completed
 
 
-def normalize_run_estimate(value):
-    estimate = fields(value, ("kind", "unit", "total", "start", "latest", "source"), "run_estimate")
+def estimate_window(estimate, *, stored=False):
     kind, unit, total = (estimate.get(key) for key in ("kind", "unit", "total"))
     if kind not in RUN_ESTIMATE_KINDS or unit not in RUN_ESTIMATE_UNITS:
         raise ValueError("run_estimate requires a training or evaluation run and a step, sample, or batch unit")
     if type(total) is not int or not 0 < total < 2**53:
         raise ValueError("run_estimate total must be a positive safe integer")
-    start_at, start_completed = estimate_sample(estimate.get("start"))
-    latest_at, latest_completed = estimate_sample(estimate.get("latest"))
+    start_at, start_completed = estimate_sample(estimate.get("start"), stored=stored)
+    latest_at, latest_completed = estimate_sample(estimate.get("latest"), stored=stored)
     if not 0 <= start_completed < latest_completed < total or latest_at <= start_at:
         raise ValueError("run_estimate requires advancing times and progress below the total")
+    return start_at, start_completed, latest_at, latest_completed
+
+
+def normalize_run_estimate(value):
+    estimate = fields(value, RUN_ESTIMATE_INPUTS, "run_estimate")
+    start_at, start_completed, latest_at, latest_completed = estimate_window(estimate)
     source = text_field(estimate.get("source"), "run_estimate source", 250, True)
     elapsed = (latest_at - start_at).total_seconds()
     progress = latest_completed - start_completed
     try:
         rate = progress / elapsed
-        remaining = timedelta(seconds=(total - latest_completed) * elapsed / progress)
+        remaining = timedelta(seconds=(estimate["total"] - latest_completed) * elapsed / progress)
         finish = latest_at + max(remaining, datetime.resolution)
     except OverflowError as error:
         raise ValueError("run_estimate exceeds the supported time or progress range") from error
     return {
-        "kind": kind, "unit": unit, "total": total,
+        "kind": estimate["kind"], "unit": estimate["unit"], "total": estimate["total"],
         "start": {"at": start_at.isoformat(), "completed": start_completed},
         "latest": {"at": latest_at.isoformat(), "completed": latest_completed},
         "rate": rate, "finish_at": finish.isoformat(), "source": source,
@@ -318,6 +327,15 @@ class TaskMatch(NamedTuple):
     task: Optional[dict] = None
     reason: Optional[str] = None
     choices: tuple[dict, ...] = ()
+    project_topic: bool = False
+
+    @property
+    def task_id(self):
+        return self.task["id"] if self.task else None
+
+    @property
+    def project_only(self):
+        return self.project_topic or bool(self.reason)
 
 
 def selected_task(row):
@@ -409,7 +427,10 @@ class Workspace:
             raise ValueError(f"Expected a JSON {expected.__name__} in {path}")
         return value
 
-    def match_task(self, query, previous=None):
+    def memory_index(self):
+        return self.read_context_json(self.file("memory_index", "index.json"), list)
+
+    def match_task(self, query, previous=None, *, memories=None):
         query = prompt_text(query)
         if PAUSE_CONTINUATION.match(query) or CREATE_TASK.match(query):
             return TaskMatch()
@@ -438,10 +459,7 @@ class Workspace:
         if pending.is_file():
             index.extend(self.read_context_json(pending, list))
         if target:
-            exact = [
-                row for row in index
-                if target in {task_phrase(value) for value in (row["title"], *row.get("aliases", []))}
-            ]
+            exact = [row for row in index if target in topic_names(row)]
             if exact:
                 if len(exact) == 1:
                     return selected_task(exact[0])
@@ -458,23 +476,40 @@ class Workspace:
             if hits:
                 scores.append((hits, len(query_terms & terms(row.get("summary", ""))), row))
         ranked = nlargest(MAX_TASK_CHOICES, scores, key=lambda match: match[:2])
+        if ranked and target and not continuation and not status_change:
+            if memories is None:
+                memories = self.memory_index()
+            if any(row["state"] == "active" and row["task_id"] is None and target in topic_names(row)
+                   for row in memories):
+                return TaskMatch(project_topic=True)
         if ranked and ranked[0][0] >= 2 and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
             return selected_task(ranked[0][2])
         if len(ranked) > 1 or status_change or continuation:
             return TaskMatch(reason="needs_choice", choices=tuple(row for _, _, row in ranked))
         return TaskMatch()
 
-    def shortlist(self, query, task_id=None):
+    def shortlist(self, query, task_id=None, *, project_only=False, memories=None):
         query = prompt_text(query)
         if PAUSE_CONTINUATION.match(query):
             return []
-        index = self.read_context_json(self.file("memory_index", "index.json"), list)
+        if memories is None:
+            memories = self.memory_index()
         query_terms = terms(query)
+        phrase = task_phrase(query)
+        scoped = task_id is not None or project_only
         scored = []
-        for row in index:
+        for row in memories:
             if row["state"] != "active":
                 continue
-            linked = task_id is not None and row["task_id"] == task_id
+            owner = row["task_id"]
+            linked = owner is not None and owner == task_id
+            if scoped and not linked:
+                if owner is not None:
+                    continue
+                if row["id"].casefold() not in query_terms and not any(
+                    name and name in phrase for name in topic_names(row)
+                ):
+                    continue
             score = overlap(query_terms, row)
             if linked or score >= 3:
                 scored.append((score + (4 if linked else 0), row))
@@ -486,11 +521,16 @@ class Workspace:
             for _, row in sorted(scored, key=lambda pair: (-pair[0], pair[1]["id"]))[:MAX_CANDIDATES]
         ]
 
-    def context(self, query, previous=None, picks=None):
+    def lookup(self, query, previous=None):
         query = prompt_text(query)
-        match = self.match_task(query, previous)
-        task = match.task
-        candidates = self.shortlist(query, task["id"] if task else None)
+        if PAUSE_CONTINUATION.match(query):
+            return TaskMatch(), []
+        memories = self.memory_index()
+        match = self.match_task(query, previous, memories=memories)
+        return match, self.shortlist(query, match.task_id, project_only=match.project_only, memories=memories)
+
+    def context(self, query, previous=None, picks=None):
+        match, candidates = self.lookup(query, previous)
         return self.render_context(match, candidates, picks)
 
     def selection_file(self, query, task_id, session_key):
@@ -503,10 +543,8 @@ class Workspace:
         return self.file("_runtime", "selections", f"{digest(*scope, query)}.json")
 
     def prompt_context(self, query, last_task, session_key, turn_id):
-        match = self.match_task(query, last_task)
-        task = match.task
-        task_id = task["id"] if task else None
-        candidates = self.shortlist(query, task_id)
+        match, candidates = self.lookup(query, last_task)
+        task_id = match.task_id
         guidance = WRITE_GUIDANCE.format(turn=turn_id)
         if match.reason:
             return {**self.render_context(match, candidates, None, guidance), "selection": "local"}, []
@@ -543,8 +581,7 @@ class Workspace:
             return handle.read(MAX_MEMORY_CONTENT_BYTES)
 
     def render_context(self, match, candidates, picks, guidance=""):
-        task = match.task
-        task_id = task["id"] if task else None
+        task_id = match.task_id
         candidate_ids = [row["id"] for row in candidates]
         if picks is None:
             linked = [row["id"] for row in candidates if row["task_id"] == task_id and task_id]
@@ -1094,10 +1131,8 @@ def main():
                     path = workspace.file("_runtime", "sessions", f"{session_key}.json")
                     session = read_json(path) if path.is_file() else {}
                     last_task = session.get("last_task_id", session.get("task_id"))
-                match = workspace.match_task(query, last_task)
-                task = match.task
-                task_id = task["id"] if task else None
-                candidates = workspace.shortlist(query, task_id)
+                match, candidates = workspace.lookup(query, last_task)
+                task_id = match.task_id
                 if args.command == "candidates":
                     response = candidates
                 else:

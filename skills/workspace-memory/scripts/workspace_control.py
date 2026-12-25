@@ -235,7 +235,7 @@ def initialize(root, args):
             raise installer.InstallError("Workspace task journal is inconsistent; run doctor before importing history")
         if prior is None or args.refresh_overview:
             body = overview.render(inspection, report)
-    installer.manage(root, "init", args.clients)
+    installer.manage(root, "init", args.clients, hook_mode=args.hook_mode)
     if tasks:
         print("Historical task import: " + json.dumps(history.apply(root, tasks), ensure_ascii=False))
     if body is not None:
@@ -279,7 +279,7 @@ def main():
         if action in ("inspect", "init"):
             command.add_argument("--history-limit", type=int, choices=range(0, 13), default=6)
         if action == "init":
-            command.add_argument("--clients", nargs="+", choices=installer.CLIENTS, default=list(installer.CLIENTS))
+            installer.add_hook_options(command)
             command.add_argument("--report", type=Path)
             command.add_argument("--refresh-overview", action="store_true")
         elif action == "uninstall":

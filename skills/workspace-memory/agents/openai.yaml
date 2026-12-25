@@ -1,0 +1,4 @@
+interface:
+  display_name: "Workspace Memory"
+  short_description: "Initialize and manage shared workspace memory"
+  default_prompt: "Use $workspace-memory to initialize this workspace."
