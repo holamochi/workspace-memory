@@ -14,6 +14,7 @@ Workspace Memory 提供 `workspace-memory` 技能。Codex 和使用 Claude Code 
 - **继续任务**时，钩子按请求加载相关内容。同一会话可直接说「继续」，也可以用完整标题或唯一别名切换任务。
 - **记录进展**时，模型在最终回复前通过项目内的 `record` 命令保存结果、验证证据和下一步。写回会核对当前任务版本，避免过期的会话更新覆盖新进展。已有成果的任务归属还未确定时，可保存成项目级笔记，供后续检索。每次写回后，`OVERVIEW.md` 的「当前状态」会自动刷新。
 - **回答结束时检查**本轮是否改过文件或写回失败。如果仍无记录，钩子提醒模型检查一次。模型可以判断无需记录并直接结束，纯问答不会触发。
+- **没有钩子也能写回**。Antigravity 或尚未信任钩子的 Codex 用 `workspace_start.py` 读取项目时，会同时拿到可直接使用的 `record` 命令，也可以在项目里运行 `python3 .workspace-agent/workspace_agent.py guide` 获取。这类会话没有结束提醒，由模型自行检查。
 
 ## 快速开始
 
@@ -81,7 +82,7 @@ ln -s ../workspace-memory/scripts "$HOME/.codex/skills/workspace-agent/scripts"
 - `available` 时使用 `context`，信息够用即停止检索。`source` 是相对 `workspace` 的已读路径，仅在缺少必要信息时定点补读同一任务。只有选错会影响工作时，才按用途和已核实的差异请用户选择。
 - `missing` 时继续原任务。用户已明确要求或同意时按 `workspace-memory` 在返回的项目根目录初始化。否则在本次回复中询问一次，拒绝后本会话不再询问该项目。
 - 工具缺失、`disabled` 或 `excluded` 时继续原任务。`damaged` 时说明问题，按需用 `doctor` 排查。
-- 有实质进展且本轮钩子提供了 `record` 命令时，按钩子说明在回复前写回。任务编号、回合 ID、`source` 和回执仅供内部使用。
+- 有实质进展时，按本轮钩子或上述读取结果给出的 `record` 命令在回复前写回。任务编号、回合 ID、`source` 和回执仅供内部使用。
 ```
 <!-- workspace-agent-global:end -->
 

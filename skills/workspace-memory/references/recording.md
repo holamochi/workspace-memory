@@ -1,6 +1,6 @@
 # 写回任务和记忆
 
-使用本轮钩子给出的 `python3 .workspace-agent/workspace_agent.py record <回合ID>`。每个 JSON 对象更新一个任务，可附带相关记忆、估时和概览修改。本轮推进了多个任务时逐个提交。写回后还能继续补充，内容完全相同的重复提交只写一次，返回 `replayed`。
+使用本轮钩子给出的 `python3 .workspace-agent/workspace_agent.py record <回合ID>`。Antigravity、尚未信任钩子的 Codex 等没有注入的会话，改用 `workspace_start.py` 结果中 `record` 字段给出的完整命令，也可运行 `python3 .workspace-agent/workspace_agent.py guide` 取得。同一对话的后续请求可继续使用这条命令。读取本身不留下记录，首次写回时才登记回合。每个 JSON 对象更新一个任务，可附带相关记忆、估时和概览修改。本轮推进了多个任务时逐个提交。写回后还能继续补充，内容完全相同的重复提交只写一次，返回 `replayed`。
 
 ## 任务更新
 

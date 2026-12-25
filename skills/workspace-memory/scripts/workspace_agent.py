@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,7 @@ MAX_OVERVIEW_DONE_TASKS = 3
 MAX_OVERVIEW_MEMORIES = 5
 MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 OVERVIEW = "OVERVIEW.md"
+SESSION_VARIABLES = (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID"))
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 TURN_REFERENCE = re.compile(r"(?:[0-9a-f]{24}|[0-9a-f]{32})\Z")
 TASK_REFERENCE = re.compile(r"t-[a-z0-9]{12}\Z")
@@ -96,7 +98,7 @@ REPLY_GUIDANCE = (
     "Compare options by purpose and verified differences."
 )
 WRITE_GUIDANCE = (
-    "For verified progress run `python3 .workspace-agent/workspace_agent.py record {turn}` from project root "
+    "For verified progress run `{command}` from project root "
     "before replying. Skip examples and read-only answers. Omit secrets.\n"
     "Send one JSON object on stdin. Use the task_id you worked on, even if unmatched, or for separate new work "
     "new_task(title,goal[,acceptance,aliases]). One object covers one task, so record each task you worked on. "
@@ -106,6 +108,10 @@ WRITE_GUIDANCE = (
     "Use memory[] with stable title, content and supersedes for replacements. If unassigned send only memory. "
     "If OVERVIEW.md prose is now wrong, add overview[] with exact old and new text instead of editing the file. "
     "Check training/evaluation logs for run_estimate (workspace-memory/references/recording.md)."
+)
+HOOKLESS_GUIDANCE = (
+    "No hook will remind you in this session. Before each final reply check once whether something is worth saving. "
+    "Reuse this command for later requests in this conversation."
 )
 REVIEW_GUIDANCE = (
     "Workspace Agent: {reason}, and this turn has no project record. Check once whether verified task progress, "
@@ -719,7 +725,7 @@ class Workspace:
     def prompt_context(self, query, last_task, session_key, turn_id):
         match, candidates = self.lookup(query, last_task)
         task_id = match.task_id
-        guidance = WRITE_GUIDANCE.format(turn=turn_id)
+        guidance = WRITE_GUIDANCE.format(command=f"python3 .workspace-agent/workspace_agent.py record {turn_id}")
         if match.reason:
             return {**self.render_context(match, candidates, None, guidance), "selection": "local"}, []
         signature = selection_signature(task_id, candidates)
@@ -1223,17 +1229,50 @@ class Workspace:
             last_task = previous.get("last_task_id", previous.get("task_id"))
             write_json(session_path, session_state(turn, last_task))
 
-    def record_update(self, turn_id, delta, cwd):
+    def recording_guidance(self):
+        """Use the turn a hook opened in this session, or offer one that only the first write will open."""
+        def saved(*parts):
+            path = self.file("_runtime", *parts)
+            return self.read_context_json(path, dict) if path.is_file() else {}
+
+        session = next(((name, os.environ[key]) for name, key in SESSION_VARIABLES if os.environ.get(key)), None)
+        active = saved("sessions", f"{digest(*session)}.json").get("id") if session else None
+        hooked = active and saved("turns", f"{active}.json").get("stage") in {"submitted", "applied"}
+        turn = [active] if hooked else [
+            uuid.uuid4().hex, "--since", str(saved("checkpoint.json").get("sequence", 0)),
+            "--client", session[0] if session else "other",
+        ]
+        script = str(Path(__file__).resolve())
+        command = shlex.join(["python3", "-B", script, "--workspace", str(self.root), "record", *turn])
+        parts = [REPLY_GUIDANCE, WRITE_GUIDANCE.format(command=command), *([] if hooked else [HOOKLESS_GUIDANCE])]
+        return "\n".join(parts)
+
+    def open_turn(self, turn_id, client, sequence):
+        """Register a turn for a session without working hooks. Its writes get the same checks as any other."""
+        if not 0 <= sequence <= self.checkpoint():
+            raise ValueError("Read the project records again to get a current recording command")
+        turn = {
+            "id": turn_id, "client": client, "session_key": digest(client, turn_id), "session_id": turn_id,
+            "task_id": None, "base_sequence": sequence, "stage": "submitted", "writeback": "tool",
+            "hookless": True, "at": now(),
+        }
+        write_json(self.file("_runtime", "turns", f"{turn_id}.json"), turn)
+        write_json(self.file("_runtime", "sessions", f"{turn['session_key']}.json"), session_state(turn, None))
+
+    def record_update(self, turn_id, delta, cwd, opening=None):
         if not TURN_REFERENCE.fullmatch(turn_id) or not self.owns_cwd(cwd.resolve()):
-            raise ValueError("Use the current project's recording command")
+            raise ValueError("Use the current project's recording command. Without one, run `guide`")
         with self.lock():
             turn_path = self.file("_runtime", "turns", f"{turn_id}.json")
-            if not turn_path.is_file():
-                raise ValueError("Recording turn was not found in this workspace")
-            turn = read_json(turn_path)
             manifest = read_json(self.root / ".workspace-agent/install.json")
-            if (turn.get("writeback") != "tool" or manifest["workspace_id"] != self.workspace_id
-                    or turn["client"] not in manifest["clients"]):
+            enabled = manifest["workspace_id"] == self.workspace_id and manifest["clients"]
+            if opening and enabled and not turn_path.is_file():
+                self.open_turn(turn_id, *opening)
+            if not turn_path.is_file():
+                raise ValueError("Recording turn was not found in this workspace. Run `guide` for a new command")
+            turn = read_json(turn_path)
+            if (not enabled or turn.get("writeback") != "tool"
+                    or not turn.get("hookless") and turn["client"] not in manifest["clients"]):
                 raise ValueError("Recording is not enabled for this turn")
             session_path = self.file("_runtime", "sessions", f"{turn['session_key']}.json")
             previous = read_json(session_path) if session_path.is_file() else {}
@@ -1461,7 +1500,10 @@ def main():
     event = commands.add_parser("hook")
     event.add_argument("client", choices=("codex", "claude"))
     record = commands.add_parser("record", help="Save a structured update for a submitted turn from stdin")
-    record.add_argument("turn_id")
+    record.add_argument("turn_id", help="The ID a hook gave you. Without one, run `guide` first")
+    record.add_argument("--since", type=int, help="Open the turn at this journal position when no hook did")
+    record.add_argument("--client", choices=("codex", "claude", "other"), default="other")
+    commands.add_parser("guide", help="Get a ready `record` command when no hook gave you one")
     for name in ("candidates", "context", "prepare-selection"):
         query = commands.add_parser(name)
         query.add_argument("query")
@@ -1475,12 +1517,17 @@ def main():
         workspace = Workspace(args.workspace or locate_workspace(Path.cwd()))
         if args.command == "hook":
             response = workspace.hook(args.client, json.load(sys.stdin))
+        elif args.command == "guide":
+            if not read_json(workspace.root / ".workspace-agent/install.json")["clients"]:
+                raise ValueError("Recording is not enabled in this workspace")
+            response = {"record": workspace.recording_guidance()}
         elif args.command == "record":
             raw = sys.stdin.buffer.read(MAX_UPDATE_BYTES + 1)
             if len(raw) > MAX_UPDATE_BYTES:
                 raise ValueError(f"Update must fit in {MAX_UPDATE_BYTES} UTF-8 bytes")
             delta = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
-            response = {"outcome": workspace.record_update(args.turn_id, delta, Path.cwd())}
+            opening = None if args.since is None else (args.client, args.since)
+            response = {"outcome": workspace.record_update(args.turn_id, delta, Path.cwd(), opening)}
             if response["outcome"] == "conflict":
                 current = workspace.task_progress(delta["task_id"])
                 response.update(current=current, action=(

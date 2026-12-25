@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1040,6 +1041,64 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("SECOND-RECALL-MARKER", result["context"])
         self.assertLessEqual(len(result["context"].encode("utf-8")), MAX_CONTEXT_BYTES)
         self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def startup_command(self, **session):
+        variables = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "", **session}
+        with patch.dict(os.environ, variables):
+            return shlex.split(re.search(r"run `([^`]+)`", probe(self.docs, None)["record"]).group(1))
+
+    def test_a_session_without_hooks_records_through_the_startup_command(self):
+        task = self.create()
+        before = sorted(self.store.agent.rglob("*"))
+        command = self.startup_command()
+        late = self.startup_command(CODEX_THREAD_ID="untrusted")
+        self.assertEqual(sorted(self.store.agent.rglob("*")), before)
+
+        def record(argv, update):
+            return subprocess.run(argv, input=json.dumps(update), text=True, capture_output=True, cwd=self.docs)
+
+        update = {"task_id": task, "status": "in_progress", "summary": "Recounted without hooks."}
+        extra = {"new_task": {"title": "Pressure table", "goal": "Convert bar"}, "status": "todo", "summary": "Planned."}
+        for payload, outcome in ((update, "applied"), (extra, "applied"), (update, "replayed")):
+            self.assertEqual(json.loads(record(command, payload).stdout), {"outcome": outcome})
+        state = json.loads(self.store.task_file(task).read_text())
+        self.assertEqual((state["revision"], state["recent"][-1]["client"]), (2, "other"))
+
+        conflict = json.loads(record(late, {**update, "summary": "Added a check."}).stdout)
+        self.assertEqual((conflict["outcome"], conflict["current"]["revision"]), ("conflict", 2))
+        merged = {**update, "summary": "Added a check.", "base_revision": 2}
+        self.assertEqual(json.loads(record(late, merged).stdout), {"outcome": "applied"})
+        self.assertEqual(json.loads(self.store.task_file(task).read_text())["recent"][-1]["client"], "codex")
+        self.assertEqual(json.loads(self.control("doctor").stdout)["status"], "installed")
+
+        ahead = self.startup_command()
+        ahead[ahead.index("--since") + 1] = "999"
+        self.assertIn("Read the project records again", record(ahead, update).stderr)
+        self.assertFalse(self.store.file("_runtime", "turns", f"{ahead[ahead.index('record') + 1]}.json").exists())
+        fresh = self.startup_command()
+
+        installed = [sys.executable, "-B", str(self.root / ".workspace-agent/workspace_agent.py")]
+        self.assertIn("run `guide` first", record([*installed, "record", "--help"], None).stdout)
+        self.assertIn("run `guide`", record([*installed, "record", "current"], update).stderr)
+        self.assertIn("Run `guide`", record([*installed, "record", "0" * 32], update).stderr)
+        before = sorted(self.store.agent.rglob("*"))
+        guided = json.loads(record([*installed, "guide"], None).stdout)["record"]
+        self.assertEqual(sorted(self.store.agent.rglob("*")), before)
+        guided = shlex.split(re.search(r"run `([^`]+)`", guided).group(1))
+        self.assertEqual(json.loads(record(guided, {**update, "summary": "Guided."}).stdout), {"outcome": "applied"})
+        self.control("uninstall")
+        self.assertEqual(record([*installed, "guide"], None).returncode, 1)
+        self.assertNotIn("record", probe(self.docs, None))
+        self.assertEqual(record(fresh, update).returncode, 1)
+
+    def test_startup_reuses_the_turn_of_a_hooked_session(self):
+        turn, _ = self.recording_command(self.submit("claude", "hooked", "Fix the export", legacy=False))
+        self.assertEqual(self.startup_command(CLAUDE_CODE_SESSION_ID="hooked")[-2:], ["record", turn])
+        self.assertNotIn(turn, self.startup_command(CLAUDE_CODE_SESSION_ID="another"))
+        turn, _ = self.recording_command(self.submit("codex", "hooked", "Fix the export", "one", legacy=False))
+        self.assertEqual(self.startup_command(CODEX_THREAD_ID="hooked")[-1], turn)
+        self.hook("codex", "Interrupt", "hooked", "one")
+        self.assertIn("--since", self.startup_command(CODEX_THREAD_ID="hooked"))
 
     def test_startup_distinguishes_legacy_detached_archive_and_damage(self):
         self.control("migrate", "--rollback")

@@ -100,8 +100,10 @@ def probe(workspace, query):
         if regular_record(root / relative, root):
             result["overview"] = relative.as_posix()
         result["status"] = "available"
+        store = StartupContext(root, data, manifest["workspace_id"])
+        if os.name == "posix":
+            result["record"] = store.recording_guidance()
         if query:
-            store = StartupContext(root, data, manifest["workspace_id"])
             found = store.context(clip(query, 1200))
             result["context"] = clip(found["context"], MAX_CONTEXT_BYTES)
             result["task_id"] = found["task_id"]
